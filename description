@@ -1,0 +1,736 @@
+下面按「先全景、再逐层」的顺序，把整套代码的实现逻辑讲清楚。所有结论都来自直接阅读仓库源码（qspr_agent/*.py、qspr_gui.py、qspr_runner.py、nlp_generator.py、qspr_log_to_rx_data.py、result_processor.py、result_tools/、打包脚本、dev_scratch/ 验证脚本）。
+
+---
+
+一、软件定位与总体架构
+
+XTT-Runner（QSPR-Agent） 是一套 Windows 桌面自动化测试工具，用来做 Qualcomm QSPR（QDART 的测试管理器）的 XTT/Tree 测试序列自动化：
+
+- 用户在 PySide6 GUI 里编排一个有序步骤列表（tree 测试树 / adb 命令 / 外部 exe/bat / delay 延时）。
+- 点 Start 后，所有执行都通过一个 LangGraph 智能体图：planner → executor → (advance | diagnose) → report。
+- 每个任务由 TaskExecutor 同步执行；失败时 diagnose 节点询问 LLM 决定 retry / adjust / skip / stop。
+- adb 命令走一套分级判定 + 自愈阶梯（固定规则 → 学习记忆 → 人工标记 → LLM → 暂按通过），失败时重试 → 整批重放 → 重启设备 → 重放。
+- 子进程输出统一用非阻塞 + 卡死检测读取（60 秒静默触发探针分类）。
+- 每次 tree 运行后，结果做三件事：CSV 改名、解析 XML + 日志 RX 数据落本地缓存/CSV、整轮结束后后台同步 MySQL；可选再调用 result_tools/ 里交付的解析脚本生成报告。
+
+                    ┌───────────────────────────────────────────────┐
+                    │                qspr_gui.py (MainWindow)       │
+                    │  Task List │ Monitor(log/result) │ Graph 页   │
+                    │  Chatbox(NLP 生成树)  Tools(标记库/DB)  File   │
+                    └───────────────┬───────────────────────────────┘
+                                    │ AgentWorker(QThread)
+                                    │ Qt signals: log/decision/node/substep/section/step/progress
+                                    ▼
+                    ┌───────────────────────────────────────────────┐
+                    │        qspr_agent/graph.py  (LangGraph)       │
+                    │ planner → executor ⇄ diagnose → advance →     │
+                    │                     → report → END            │
+                    └───────────────┬───────────────────────────────┘
+                                    │ tools.execute_task(task, stop_event, provider, on_substep)
+                                    ▼
+                    ┌───────────────────────────────────────────────┐
+                    │        qspr_agent/tools.py  TaskExecutor      │
+                    │  delay │ adb │ exe │ tree                     │
+                    └──┬──────────────┬──────────────────┬──────────┘
+                       │              │                  │
+             ┌─────────▼──┐  ┌────────▼────────┐  ┌──────▼────────────────┐
+             │ adb_tool   │  │ section_guard   │  │ tree 三引擎:           │
+             │ +stall +   │  │ (desense 场景   │  │  qspr_runner (QSPR.exe│
+             │ adb_learning│  │  看门狗/收尾)   │  │   /QSPRCli.exe)       │
+             │ +mark_lib  │  │ process_registry│  │  qspr_automation(COM) │
+             └─────┬──────┘  └────────┬────────┘  └──────┬────────────────┘
+                   │                  │                  │
+             │ +mark_lib  │  │ process_registry│  │  qspr_automation(COM) │
+             └─────┬──────┘  └────────┬────────┘  └──────┬────────────────┘
+                   │                  │                  │
+                   ▼                  ▼                  ▼
+             adb / bat / exe   taskkill 进程树    QSPR 结果 XML/CSV/日志
+                   │
+                   ▼
+      result_parsing(CSV改名+解析工具) → results_db(XML/RX 解析 → 本地 CSV/JSON 缓存 → MySQL 同步)
+
+---
+
+二、文件清单与职责
+
+┌───────────────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                             文件                              │                                                         职责                                                         │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_gui.py (2431行)                                          │ 入口 main()；Step 数据模型、CommandInput 多行解析、GraphFlowView/Widget 可视化、MainWindow 全部交互与信号桥接        │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/worker.py                                          │ AgentWorker(QThread)：把 GUI Step 转 AgentTask，后台跑 graph.run_agent，信号回传 GUI；SignalLogHandler 把日志桥到    │
+│                                                               │ GUI                                                                                                                  │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/state.py                                           │ AgentTask（任务定义+运行时状态）与 AgentState（LangGraph 状态 schema）                                               │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/graph.py                                           │ LangGraph 节点 planner/executor/diagnose/advance/report、路由、SQLite checkpointer、run_agent()                      │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/tools.py                                           │ TaskExecutor：四类任务执行、持久进程启动、子流程事件、tree 后处理、NLP 生成树入口                                    │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/adb_tool.py                                        │ AdbMemory（持久成功记忆）+ AdbTool（结果判定流水线 + 重试/重放/重启自愈阶梯）+ list_adb_devices                      │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/adb_learning.py                                    │ 从 TASplus 站点日志和工程师 bat/脚本挖掘 adb 命令语料库 adb_learned.json（类别/digest/ready 标记/序列）              │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/mark_library.py                                    │ 人工标记库 mark_library.json（marks + pending），GUI 的「ADB 命令标记库」对话框                                      │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/stall.py                                           │ 非阻塞输出读取 + 卡死探针（wait-for-device / adb-server / 长测试 / QSPR 心跳）                                       │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/section_guard.py                                   │ Desense 场景段（enter/exit）生命周期：看门狗重启常驻进程、退出时保证关闭                                             │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/device_target.py                                   │ 多设备：给 adb 插入 -s SN；给 bat/exe 注入 ANDROID_SERIAL                                                            │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/process_registry.py                                │ 全局进程注册表，Stop 时按 PID 进程树 + 按镜像名杀掉 QSPR.exe/QSPRCli.exe                                             │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/qspr_automation.py                                 │ pythonnet 驱动 QSPR.exe 官方自动化接口（逐项实时事件 + 事件静默判卡死）                                              │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/result_parsing.py                                  │ 找到本次 tree 的新 CSV、改名 <SN>_<tree>_<stamp>.csv、在子进程里跑 result_tools/<工具>/ *_Plot.py                    │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/results_db.py                                      │ 解析 QSPR XmlForDB 结果 XML 与运行日志 RX；写 tests/rx CSV 与 JSON 缓存；PyMySQL 同步三张表                          │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/paths.py                                           │ 所有外部路径（QSPR/QSPRCli/DLL/TestLog/Log 目录、adb 候选）与 app_base_dir()/agent_state_dir()/read_xtt_bytes()      │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_agent/logging_setup.py                                   │ 日志格式、自定义级别 PASS/FAIL/STATE/ITEM/BREAK、每轮日志文件开关                                                    │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_runner.py                                                │ 两个 tree 引擎：run_xtt_real（QSPRCli.exe）与 run_xtt_via_qspr（QSPR.exe 命令行开关），输出解析 parse_qsprcli_output │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ qspr_log_to_rx_data.py                                        │ 从运行日志的 [persistent] hex dump 中解析 FTM WLAN PER 测量，生成 RX 行                                              │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ nlp_generator.py                                              │ 自然语言 → 参考 XTT 模板裁剪装配成新 .xtt/.cxtt                                                                      │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ result_processor.py                                           │ 独立的历史遗留 XML→CSV/Excel 模块（当前主链路不再引用，只有注释提及）                                                │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ result_tools/                                                 │ 交付的解析工具（WCN7851_Plot.py、Everest_Lite_Plot.py 等），约定入口 *_Plot.py，CLI -r <csv> -p <0|1>                │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ QSPR-Agent.spec / make_release.bat / _pack_helper.py /        │ PyInstaller onedir 打包、版本号自增、zip 发布                                                                        │
+│ VERSION                                                       │                                                                                                                      │
+├───────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ dev_scratch/*.py                                              │ 四个无硬件验证脚本（dry_run / e2e_worker / gui_smoke / mysql_live_test）                                             │
+└───────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+---
+
+三、启动流程
+
+入口是 qspr_gui.py：
+
+def main():
+    app = QApplication(sys.argv)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+MainWindow.__init__ 顺序：
+
+1. 读版本号 qspr_agent/_version.py 设置窗口标题。
+2. 初始化状态：steps: list[Step]、global_sn（全局 Scan DUT 串号）、worker、_section_step_map/_section_badge（场景角标）、_current_log_path、_run_start_time 等。
+3. 建菜单：
+   - File：Open / Save / Save As → 任务列表 JSON（.qsprtask）。
+   - Tools：ADB 命令标记库、数据库设置 (MySQL)、立即同步结果到数据库。
+   - Help：用户手册（读 docs/user_manual.html 用 QTextBrowser 显示）。
+4. _build_chatbox()：顶部可折叠 NLP 输入区（Open/Save/OK，OK 调 NlpTreeGenerator.generate 生成 .xtt 并自动追加一个 tree Step）。
+5. _build_tasks_tab() / _build_monitor_tab() / _build_graph_tab() 三个页签。
+6. _reopen_last_tasklist()：用 QSettings("Goertek","QSPRRunner") 记的 last_tasklist 路径，启动时静默恢复上次任务列表。
+
+▎ 注意：qspr_runner.py 只是被 tools.py 导入的库模块，没有 main()，单独双击会立即退出（正常现象）。
+
+---
+
+四、核心数据模型
+
+4.1 Step（GUI 侧，qspr_gui.py:210）
+
+@dataclass
+class Step:
+    kind: str            # 'tree' | 'adb' | 'exe' | 'delay'
+    name: str
+    target_serial: str   # 本步骤目标设备 SN（"" = 用全局/默认）
+    # tree
+    xtt_path, sn="1234", global_vars={}, timeout_min=180.0,
+    show_qspr_window=False, tree_runner="qspr", parse_tool=""
+    # adb
+    command, commands: list[str], persistent_commands: dict[str, str]
+    section_role, section_verify, section_name
+    # exe
+    exe_path, arguments, persistent, ready_string, critical
+    # delay
+    delay_seconds
+    # 通用
+    weight=1.0, enabled=True
+
+- label() 生成列表里显示的文字（带 [Tree ]/[ADB  ]/[Exe  ]/[Delay] 前缀、@SN、[进入/退出场景] 等标记）。
+- summary() 生成 tooltip。
+- to_dict()/from_dict() 用于任务列表文件（JSON {"version":1,"steps":[...]}）。
+- weight 用于进度条加权估算；enabled 对应列表行首复选框（取消勾选保留在文件里但不执行）。
+
+4.2 AgentTask（执行侧，state.py:20）
+
+与 Step 对应但多了运行时字段：status（pending/running/passed/failed/skipped）、attempts、error、elapsed_s、last_result_ctx、section_id（运行时由 enter 任务生成）、step_index（＝GUI 任务行号，用于场景角标）。to_step_dict()/from_step_dict() 用于序列化（注意 section_id/step_index 不序列化）。
+
+4.3 AgentState（state.py:134，继承 MessagesState）
+
+字段：mission, tasks, current_index, max_retries, decision, finished, overall_ok, stop_requested, error_detail, sn, timeout_min。default_agent_state() 给 max_retries=3, sn="1234", timeout_min=180。
+
+关键设计：stop_event / on_decision / on_task / on_node / on_substep 不是状态字段而是闭包绑定在 QsprGraph 实例上，因为 threading.Event 不可 JSON 序列化、会破坏 SQLite checkpointer。
+
+---
+
+五、执行主链路：AgentWorker → LangGraph
+
+5.1 AgentWorker（worker.py）
+
+信号：log_signal、decision_signal、node_signal、substep_signal、section_signal、step_started/step_finished(index,label,status)、progress(cur,total)、all_done(ok)、finished_sig。
+
+- request_stop()：先 REGISTRY.kill_all()（因为 stop 事件无法打断阻塞的 subprocess 读取），再 _stop_event.set()，日志记 [STOP] killed N process(es)。
+- _to_agent_task(st)：逐字段从 Step 拷贝到 AgentTask，有几个关键规则：
+  - tree：t.sn = target_serial or st.sn（步骤设备优先于自身 sn）；tree_runner = st.tree_runner or "qspr"。
+  - adb：commands 为空时从 command 按行拆；persistent_commands、section_role/verify/name 原样带。
+  - exe：critical = st.critical，默认值回退到 persistent（持久 FTM 脚本天然是关键前置）；section_* 同 adb。
+  - delay：delay_seconds。
+- run()（QThread 线程入口）：手动 debugpy.trace_this_thread(True) 让 VSCode 断点能进 Qt 线程；调 _run()。
+- _run()：
+  a. 批量转换 Step → AgentTask。
+  b. adb_tool.TOOL._marks.reload() 重新读取人工标记库（使手改文件立即生效）。
+  c. 往根 logger 挂一个 SignalLogHandler(log_signal.emit)（LOGFORMAT 格式化），这样所有命名模块 logger 记录既进每轮文件又进 GUI 日志框；finally 移除。
+- _run_inner()：调 graph.run_agent(tasks=..., llm_config=..., max_retries=..., on_decision=..., on_task=..., on_node=..., on_substep=..., stop_event=...)。
+  - finally：EXECUTOR._guard.shutdown(self._stop_event) —— 无论正常结束/异常/停止，都强制关闭仍打开的 desense 场景。
+  - 发 progress(len,len)、all_done(ok)。
+- 回调转发：
+  - _on_task(idx,label,status)：发出 progress(idx+1,total)；running → step_started；skipped → step_started+step_finished；passed/failed → step_started+step_finished。
+  - _on_substep(event)：kind=="section" 且 key in ("state","step_map") 时另发 section_signal。
+
+5.2 LangGraph 图（graph.py）
+
+图结构（QsprGraph.build()）：
+
+START → planner → executor ──passed→ advance ──→ executor
+                     │                │
+                     │failed          └─(全部完)→ report → END
+                     ▼
+                  diagnose ──retry/adjust/skip→ executor
+                     │
+                     └─stop/finished→ report → END
+
+planner（_planner_node）
+
+- 若 state["tasks"] 已有（GUI 传了步骤），直接 {} 通过。
+- 否则有 mission 时调 tools.generate_tree_plan(mission)（nlp_generator 生成 XTT），成功则派发一个 tree 任务；否则记日志返回空任务列表。
+
+executor（_executor_node）
+
+- idx >= len(tasks) → finished=True, overall_ok=_overall_ok(tasks)。
+- 任务已 passed/skipped → 直接推进（防 diagnose 循环）。
+- stop_event 已置位 → 标 failed「stopped by user」，finished=True, overall_ok=False, stop_requested=True。
+- 正常：status="running"、attempts+=1、step_index=idx，调 tools.execute_task(task, stop_event, provider, on_substep)。
+- 执行后若 stop 且失败 → 直接结束；否则只更新 decision。
+- 包装器 _wrapped_executor 调 on_task(idx,label,status) 实时回报进度。
+
+diagnose（_diagnose_node）
+
+- 先做重试预算：attempts >= max_retries → 标 skipped；若是 critical 任务调用 _skip_to_next_critical，否则 current_index+1。
+- 否则询问 LLM（_ask_llm_for_decision）：系统提示要求第一行 DECISION:<retry|adjust|skip|stop>，第二行 REASON:<原因>；用户消息带任务、命令/路径、错误、已尝试次数，以及已学习 adb 命令库 AdbCorpus.context_block()（鼓励 LLM 优先提出直接 adb 命令而非 bat）。LLM 不可用时回退策略 retry if attempts<max_retries else skip。
+- 分支：
+  - stop：任务 failed，finished=True, overall_ok=False, stop_requested=True。
+  - retry：status="pending"，留在同一索引重跑。
+  - adjust：_extract_adjustment(task, reason) 从 REASON 里正则提取 command=<...> / cmd: ...，经 _command_is_safe 校验（黑名单 format /del /rmdir /rd /taskkill /shutdown /rm -rf /> c: /del /f /s；白名单前缀 adb/echo/ping/timeout，故意不含 cmd /c）。安全则写回 task.command = adjusted（注意只改 command，多命令 commands 列表不受影响），再重试。
+  - skip：标 skipped；若 critical 则 _skip_to_next_critical。
+- _skip_to_next_critical：关键任务失败后跳过其后所有依赖任务直到下一个 critical 任务（下一个关键任务可重新建立前置条件，如 FTM1 失败跳过 tree1 但 FTM2 仍可重新进入 FTM）；若后面没有 critical 任务则终止整轮（finished=True, stop_requested=True）。
+- last_result_ctx 故意置空（结果不再经 XML 摘要给 LLM，而是靠 CSV 解析工具）。
+
+advance / report
+
+- advance：current_index+1，到末尾则 finished=True, overall_ok=_overall_ok。
+- report：汇总 _overall_ok（至少一个任务且全部 passed；空列表不算成功）。
+- _route_after_executor：stop_requested/finished/idx越界 → finish；passed → advance；failed → diagnose；其余（pending/skipped）→ advance。
+- _route_after_diagnose：stop/finished → finish，否则回 executor。
+
+图可视化 / 持久化
+
+- _wrap_node(name, fn, extra_fn)：节点进入前发 on_node(name, {"phase":"enter"})，完成后发 {"phase":"done", **extra}（executor 带 index/label/status/attempts/error；diagnose 带 decision；report 带 overall_ok）。可视化永不抛错。
+- _wrapped_diagnose 发 on_decision(decision)，_wrapped_report 发「运行结束：全部通过/存在未通过项」。
+- create_checkpointer()：优先 langgraph.checkpoint.sqlite.SqliteSaver 存 agent_state/agent.db（check_same_thread=False），失败回退 MemorySaver。
+- run_agent()：thread_id 每轮唯一（时间戳 + id(state)），避免复用固定 thread_id 导致续跑旧 checkpoint。
+
+---
+
+六、TaskExecutor（tools.py）
+
+单例 EXECUTOR = TaskExecutor()，内含一个 SectionGuard、_current_log_path（GUI 在开跑时 set_log_path 传进来的本次日志路径，供 RX 解析）。
+
+6.1 公共骨架
+
+- 批次追踪：类属性 _batch_commands（带锁）。连续 adb/exe 任务构成一个"批次"；非命令任务（tree/delay）清空批次。批次用于自愈阶梯的"整批重放"。
+- execute(task, stop_event, provider, on_substep)：
+  a. 设 self._on_substep；从 task.target_serial 生成 env = target_env(serial)（ANDROID_SERIAL），调用 guard.set_context(provider, task_stop_event=stop_event, env=...)，并把 on_substep 挂给 guard（供 guard 发场景事件）。
+  b. _run(task, ...) 分发到 _run_delay / _run_adb / _run_exe / _run_tree。
+  c. 若 stop 已置位且 ok → 改判 failed「stopped」。
+  d. 异常兜底 → failed。
+  e. finally 清 _on_substep。
+  f. 回写 task.status/elapsed_s/error，返回 {"ok","detail","elapsed_s"}。
+- 子流程事件 _emit_sub(event)：{"kind","key","phase","i","n","detail",...} 发给 GUI 动态子流程图；异常吞掉（可视化不能影响执行）。_sub_template(kind, nodes, edges) 先发模板。
+
+6.2 delay 任务（_run_delay）
+
+发子流程模板（倒计时→完成），_sleep_abortable 以 0.2s 切片睡眠可被 stop 打断。
+
+6.3 adb 任务（_run_adb / _run_adb_inner / _run_adb_single）
+
+1. _handle_section_role(task)（见第 9 节）：enter 先建 section 并绑定 step_map；exit 只记录 section_id=""。
+2. _run_adb_inner：
+   - lines = task.commands（空则取 task.command）。
+   - 单行：发模板（cmd_1 → verdict），调 _run_adb_single，按结果发 enter/done/fail 事件。
+   - 多行：发多节点模板（cmd_i 链 + verdict）；逐行：
+     - stop 检查 → 余下节点发 skip。
+     - 判断该行是否 persistent：先看 task.persistent_commands（GUI 解析时写入的 cmd→ready 标记），否则运行时兜底 self._adb.classify_send_mode(cmd)（查语料库 adb_learned.json，若是 kind=="persistent" 返回 ready 标记）。这样任务文件在无语料库机器上创建也能识别 ftmdaemon 之类常驻命令。
+     - persistent → _launch_persistent(task, cmd, stop_event, ready_string=ready)；
+     - 普通 → _run_adb_single(cmd, stop_event, provider, serial)。
+     - 任一行失败：后续行发 skip，verdict fail，返回 cmd i/N failed。
+   - 全部成功返回 all N command(s) passed。
+3. _run_adb_single：
+   - 伪延时：正则 ^timeout /t (\d+) → 可中断 sleep N 秒；^ping -n (\d+) → sleep (N-1) 秒。不真的发命令。
+   - 真实命令：apply_serial(s, serial) 注入 -s SN；batch = _note_batch("adb", send)；self._adb.send_command(send, stop_event, provider, batch_commands=batch)。
+4. finally（_run_adb）：role == "exit" 或（role == "enter" and not ok）→ _finalize_section_exit(task)（保证关闭场景；enter 失败也关闭，避免半进入的场景泄漏）。
+
+6.4 exe 任务（_run_exe / _run_exe_inner / _launch_persistent）
+
+- 同样处理 section role 与 finally 关闭。
+- 命令为 "{exe_path}" {arguments}。
+- persistent=True：_launch_persistent（启动后不等待退出，等 ready 标记后返回；子流程模板 start_proc→wait_ready→verdict）。
+- 普通：_note_batch("exe", cmd)；有 target_serial 时 send_command(cmd, env=target_env(serial))，否则普通调用。即 bat 内 adb 通过 ANDROID_SERIAL 选中设备，不改脚本。
+
+_launch_persistent 细节（很关键）
+
+1. 有 serial 时：对 adb 行 apply_serial，并对进程设 env=target_env(serial)。
+2. subprocess.Popen(cmd, shell=True, env=env, stdout=PIPE, stderr=STDOUT, creationflags=CREATE_NO_WINDOW, text=True, bufsize=1)。
+3. REGISTRY.register(proc, tag="persistent", section_id=task.section_id)。
+4. 若在 section 内（section_id 非空）→ guard.note_persistent(sid, cmd, ready_string, pid)，供看门狗监督。
+5. 没有 ready 标记：立刻起一个 daemon 线程 _pump_persistent_output 排空 stdout（否则 adb shell ftmdaemon -n -dd 输出大量 TLV 调试会把管道写满、反压导致设备侧阻塞、QSPR 报 "Target device is not responding"），直接返回成功。
+6. 有 ready 标记：
+   - 用 daemon 读线程 + queue.Queue 非阻塞逐行读取（避免阻塞 readline 让超时/stop 检查失效）。
+   - 每行非空写日志 [persistent] <line>（这是 RX 解析的数据来源）；比较 norm(ready) in norm(line)（转小写、去空白），命中则：
+     - 起 _pump_persistent_output 继续排空后续输出（bat 还会继续发 adb 命令，后续 [persistent] 行要持续进日志）；
+     - 返回成功。
+   - 进程提前退出且无 ready → 失败。
+   - 截止 60s；每 15s 用 WaitForDeviceProbe() 检查 StallContext(cmd, [], 15)，fatal → REGISTRY.kill_all() 并快速失败（避免 bat 卡在 adb wait-for-device 白等 60s）。
+   - 超时失败。
+- _pump_persistent_output：逐行 ITEM 级别写 [persistent] ...，直到进程退出或 stop。
+
+6.5 tree 任务（_run_tree）
+
+1. timeout_s = timeout_min*60。
+2. 场景存活检查 _section_alive_check：guard 的 active section 若被看门狗判 failed → 直接跳过该 tree（section broken: ...），因为损坏场景会让后续结果被污染。
+3. 解析 DUT SN：task.sn（worker 已把 target_serial 优先放进来）优先；为空则现扫 list_adb_devices()[0]。
+4. 发子流程模板：check_file → start_engine → wait_result → verdict → [parse_csv] → done。
+5. check_file：xtt 不存在 → 发 skip/fail 事件并返回失败。
+6. _note_batch("tree","") 清空批次。记录 tree_started = time.time()。
+7. 按 tree_runner 选引擎：
+   - "qsprcli" → qspr_runner.run_xtt_real(xtt, serial_number=run_sn, global_vars, verbose=True, timeout=timeout_s)
+   - "automation" → qspr_automation.run_xtt_via_automation(xtt, serial_number=run_sn, global_vars, stop_event, show_window)
+   - 其余（默认 "qspr"）→ qspr_runner.run_xtt_via_qspr(xtt, serial_number=run_sn, global_vars, results_dir=DEFAULT_TEST_LOG_DIR, timeout=timeout_s, show_window)
+8. 发 wait_result/verdict 子事件，记日志 LOGVERDICT[success] tree result=... xml=...。
+9. 后处理三连（都不影响测试判定）：
+   - _rename_tree_csv(task, tree_started, sn)：找本次新 CSV → 改名。
+   - _collect_tree_results(task, tree_started, sn)：读 db_config.json，调 results_db.collect_tree_results(...) 写 CSV/缓存。
+   - _parse_tree_results(task, tree_started, sn)：有 parse_tool 时调 result_parsing.parse_after_tree(...)。
+10. 返回 result.success。
+
+generate_tree_plan(mission)：找 nlp_generator 同目录下的 QSPR tree/ 参考树目录，调 NlpTreeGenerator.generate 输出到 agent_plans/，返回 .xtt/.cxtt 路径。
+
+---
+
+七、ADB 智能判定与自愈（adb_tool.py / mark_library.py / adb_learning.py）
+
+7.1 AdbMemory（agent_state/adb_memory.json）
+
+- 结构：{command_key: {rc, digest, verify_command?, verify_digest?, successes}}；digest = 输出前 3 个非空行用 " | " 连接截断 300 字符。
+- normalize(cmd)：压缩空白。
+- serial_key(cmd)：把 adb -s <任意> 规范成 adb -s <SN>；对没有 -s 的 adb ... 也插入 -s <SN> 占位（-s 必须在 adb 后紧邻，避免误伤 EMMC -s 500M 这类工具自己的 flag）。这样 adb wait-for-device、adb -s SN wait-for-device、adb -s 3e1b5356 wait-for-device 共用一条记录。
+- recall(cmd)：先按 normalize 精确查，再按 serial_key 查。
+- record_success(cmd, rc, out_lines, verify_command="", verify_digest="")：按 serial_key 写入，累加 successes，可选记录 verify 字段（注：现有调用方都没传 verify 参数，verify 字段实际上一直空）。
+
+7.2 判定流水线 AdbTool.judge_result(command, rc, out, provider) → (ok, note)
+
+按顺序：
+
+1. 固定策略 _judge_fixed：输出小写文本包含 _ERROR_PATTERNS 中任意串（error: device offline/not found/no devices/more than one device/closed/protocol fault、device unauthorized、device still authorizing、offline、not found）→ False, "policy:fail"；rc != 0 → False；rc == 0 且无已知错误 → 返回 None（继续往下判）。
+2. 学习记忆 _judge_learned：
+   - 先查 AdbMemory 记录：若实际输出为空且记忆 digest 也为空、rc 相同 → 通过（如 wait-for-device 成功时无输出）；否则 _digest_match 比较期望首行是否出现在实际前 3 行里，True→通过，False→"learned:mismatch" 失败。
+   - 再查 AdbCorpus（adb_learned.json，ok=True 记录）同样逻辑。digest_match 对"期望为空或实际为空"返回 None（无法比较）。
+3. 人工标记 _judge_human：MarkLibrary.lookup(command) 的 verdict（ok/fail）→ 通过/失败。
+4. LLM 判定 _judge_llm（仅未学习且未标记时）：中文提示要求输出 VERDICT:<ok|fail> / REASON:<...>，附历史成功输出提示；LLM 异常或看不懂 → None（绝不因 LLM 挂了判失败）。
+5. 仍无结论 → MarkLibrary.add_pending(command, rc, out, "llm undecided") 记入待定清单，返回 True, "pending:pass-by-default"：先按通过让测试继续，等人工在 GUI 标记库里确认。
+
+7.3 自愈阶梯 send_command(command, stop_event, provider, batch_commands, env)
+
+常量：CMD_RETRIES=3、BATCH_REPLAYS=1、REBOOTS=1、RETRY_BACKOFF_S=2.0（线性 ×i）、REBOOT_WAIT_S=120。
+
+_attempt(cmd, tries)：
+- 循环最多 tries 次；每次（第 i>0 次）先可中断退避 RETRY_BACKOFF_S*i。
+- _raw_send：Popen(shell=True, env=env, CREATE_NO_WINDOW) → REGISTRY.register(tag="adb") → read_with_stall_detection(proc, cmd, stop_event, total_timeout_s=120)；stall 检测器会在输出里追加 [stall:<reason>] <detail> 行。
+- 记录完整输出（rc + 所有行都写入日志，便于回溯和人工审核）。
+- judge_result 后检查输出里有没有 [stall: 行：
+  - 有 → 解析 reason/detail，覆盖判定为失败；
+  - stop 已置位 → 返回 stopped；
+  - 调 _recover_fatal_stall：no-device / adb-server-down 时执行 adb kill-server → adb start-server → adb devices 检查是否在线，恢复成功就 continue 重发；失败则直接返回（重试无意义）。
+- 通过 → 写日志、返回成功。
+- 失败 → 记日志，继续下一次重试。
+
+send_command 完整阶梯：
+1. _attempt(command, CMD_RETRIES)；成功 → memory.record_success 并返回。
+2. note 以 stall: 开头 → 直接返回失败（没有设备，重放/重启都无意义，交给 graph diagnose）。
+3. 整批重放：对 batch_commands 逐条 _attempt，当前命令在批内则 record_success，最后 verify_state(command)（不通过才算失败）；成功返回 "batch-replay:ok"。
+4. 重启设备：reboot_device（adb reboot → sleep 5 → _wait_device_online 每 2s 轮询 adb devices，匹配指定 serial 或任一 device，最多 120s），失败返回 "reboot:device-not-back"；成功后对 batch or [command] 再重放；成功返回 "reboot-replay:ok"。
+5. 全部失败 → "self-healing ladder exhausted"，交给 graph 的 diagnose 节点。
+
+_wait_device_online(serial="") 的 serial 参数从没被调用方传入（reboot_device 没用 serial），多设备下重启判定会接受任意一台在线设备——是一个已知边界。
+
+7.4 MarkLibrary（agent_state/mark_library.json）
+
+- 结构 {"marks": {cmd: {"verdict","note"}}, "pending": {cmd: {"rc","digest","judge_note"}}}。
+- _key(cmd)：优先精确 normalize 键，否则 serial-masked 键（-s [0-9A-Za-z._:]{6,} → -s <SN>）。
+- mark(cmd, verdict, note) 添加/更新并从 pending 里移除；unmark；add_pending（已有 mark 则不记）；clear_pending；pending_items()/marked_items() 给 GUI 对话框。进程内单例 get_mark_library()，每轮开始由 worker reload()。
+- GUI 入口 Tools → ADB 命令标记库：QTreeWidget 列出「待定」与「已标记」；按钮 标记为成功/失败/删除/打开标记库文件（notepad，缺则系统默认打开）。
+
+7.5 adb_learning.py（语料挖掘）
+
+- 三种日志形态：
+  a. blocking run：fileName = adb1.exe, args = <ARGS>, ... 头部 + 后续 WaitForExit/ExitCode 与输出行（_STRUCTURAL 判断块结束）。
+  b. quick send：Send => adb <CMD> + ADB: Error = , ExitCode = 0, Output = ...（只收 rc==0 且无 Error）。
+  c. persistent：ConsoleHelper : fileName = adb1.exe, args = <CMD>（如 ftmdaemon -n -dd、dramstress）。
+- 串号统一 normalize_serial 成 -s <SN>；TASplus 函数标签 [func] 作 context；文件名含 ERROR/FAIL 则记录 ok=False。
+- 脚本解析 parse_script_file：.bat/.txt/.sh 逐行；剥离步骤序号、跳过 bat 控制流/fastboot/prose；裸设备命令（_DEVICE_CMDS 集合：cat/setprop/ftmdaemon/dramstress/emmc...）自动补 adb -s <SN> shell ；&& 链逐个规范化；_SCRIPT_RULES 按子串指定类别/timeout/wait_string（如 shell EMMC -s persistent、capture-imu- run 10000 @PASS 等）；.sh 从 RUN_COMMAND="..." 提取。
+- AdbCorpus：commands {模板: {kind, contexts, timeout_ms, wait_string, digest, successes, failures}} + sequences。detect_sequences 对每文件去重连续重复后取 3~6 元 n-gram，出现 ≥2 次、且不被更长保留 n-gram 包含的作为序列（最多 50）。
+- lookup(command) 容忍串号/引号差异（先原样、再 serial_key/补 -s <SN>、再去引号逐条匹配）。
+- classify_send_mode：persistent 或 run。
+- context_block(limit=60)：按 successes-failures 排序输出给 diagnose LLM 的参考文本（OK/UNSTABLE 标记）。
+- import_into_memory(corpus)：把语料 digest 导入 adb_memory.json（幂等，保留 successes）。
+- CLI：python -m qspr_agent.adb_learning [--dir ...] [--apply]，默认目录 repo/adb_learning_files。
+
+---
+
+八、卡死检测（stall.py）
+
+核心：read_with_stall_detection(proc, command, stop_event, *, idle_stall_s=60, total_timeout_s=None, registry=None, on_line=None, tail_size=5) -> (rc, output_lines, verdict)。
+
+实现：
+- daemon 读线程逐行 proc.stdout 入 queue.Queue，结束放 EOF 哨兵。
+- 主循环每 0.2s 取一行；None 表示本切片无输出：
+  - total_timeout_s 超时 → 输出 [timeout]、kill_process_tree、返回 (124, out, last_verdict)。
+  - idle >= idle_stall_s 且距上次探测 ≥ idle_stall_s → 构造 StallContext(command, tail, idle) 调 registry.classify：
+    - fatal → 输出 [stall:<reason>] <detail>，杀进程树，返回 (124, out, verdict)。
+    - 否则（良性）记录一次日志并按 reason 去重，重置 last_output_t = now（重新武装空闲计时器）。
+  - stop_event 置位 → 输出 [stopped]、杀进程树、返回 (1, out, None)。
+- 正常 EOF → reader_stop.set()，取 proc.returncode（wait(5)，超时则杀）。
+
+探针（按注册顺序，第一个非 None 胜出）：
+- REGISTRY（adb/bat/exe）：
+  a. WaitForDeviceProbe：命令或输出含 wait-for-device；有在线设备 → 非致命 wait-for-device；无 → 致命 no-device。
+  b. AdbServerProbe：adb devices rc≠0 或含 cannot connect/daemon not running → 致命 adb-server-down。
+  c. NormalLongTestProbe：有在线设备且命令含 ftm/calibrat/wlan/bt_/persist → 非致命 normal-long-test（如 FTM 进入慢）。
+  - 都没命中 → unknown 非致命（宁可继续等）。
+- QSPR_REGISTRY（QSPR.exe/QSPRCli.exe）：只有 QsprHangProbe：命令含 qspr，看 C:\ProgramData\Qualcomm\QUTS\Logs 下最新文件 mtime，超过 STALE_S=300s → 致命 qspr-hung；否则良性 qspr-alive。（文档说明 QUTS 心跳约 60s 一次，跟踪的是 QUTS 服务栈存活。）
+
+---
+
+九、Desense 场景段（section_guard.py）
+
+概念：[enter 任务] → [tree ×N] → [exit 任务] 构成一个"场景段"（如 FTM、Camera、DDR），中间有常驻进程需要在整段期间存活，退出时必须保证清理。
+
+- SectionHandle：id, label, scenario, persistent_cmds: {cmd: ready_marker}, closed, failed, fail_reason, state("live"|"dead")。
+- guess_scenario(commands)：按 SCENARIO_PATTERNS 关键字猜场景名（ftmdaemon/ftm→FTM；camera…→Camera；display…；wlan/wifi…→WLAN；bluetooth…→BT；audio；charger；touch；sensors），否则取首条命令去掉 adb/-s/shell/su/0 后的两个 token；GUI 里可手工填 section_name 覆盖。
+- open_section(sid, label, commands)（由 enter 任务在命令执行前调用）：
+  - 若上一个 active 段未关闭 → 起线程防御性关闭它。
+  - 创建 handle、设 active、_start_watchdog()、发 section/enter 与 state 事件（live）。
+  - 执行器在 _handle_section_role 里先发 step_map 事件（section_id → step_index），确保 GUI 能接收后续 state 事件；手工 scenario 时再补发一次 live 事件。
+- 常驻进程登记：note
+    - 每次 _restart_persistent：Popen 重起（env=self._env）、注册到该 section、起 drain 线程；有 ready 标记则最多等 60s 匹配，无则 sleep 2s 看是否还活着；成功发 live 事件，失败退避 RESTART_BACKOFF_S=5s 后再试；
+    - 用尽 → handle.failed=True，fail_reason，发 broken 事件；之后 alive_ok() 返回 False，执行器跳过该段内后续所有 tree。
+- close_section(sid, reason, exit_commands, verify_command)（/exit 任务命令跑完后调用，或 enter 失败时调用）：
+  - 标记 closed、清 active、无活动段则停看门狗；
+  - stop 已置位（用户 Stop）：不做 adb 重试，直接 REGISTRY.kill_section(sid) 并返回 False（快速清理）。
+  - 否则最多 MAX_EXIT_RETRIES=3 次：
+    i. 在 exit_commands 里逐条 adb.send_command(..., provider, env=self._env)（exit 任务自己的命令已在任务里跑过，所以实际传入 exit_commands=[]）；
+    ii. REGISTRY.kill_section(sid) 精准杀死本段进程（不碰全局进程）；
+    iii. 有 verify_command 则执行并判定；成功 → 发 closed/closed(已验证) 事件返回 True；
+    iv. 失败则退避 EXIT_RETRY_BACKOFF_S*attempt 重试。
+  - 用尽 → 最后再 kill_section，发 closed(dirty)（GUI 显示 closed(未验证)），返回 False。
+- shutdown(task_stop_event)（AgentWorker._run_inner 的 finally）：停看门狗，对所有未关闭段直接 kill_section 并标 closed，强制收尾。
+- 事件状态：live / restarting / closed / closed(dirty) / broken，GUI _on_section_event 映射为进入步骤行的角标文字（FTM live、Camera 重启中...、FTM closed、SCEN closed(未验证)、SCEN 异常）。
+
+---
+
+十、多设备（device_target.py）
+
+- apply_serial(cmd, serial)：
+  - serial 为空/命令为空 → 原样返回；命令已含 adb ... -s <SN>（正则 (?:^|[&|;]\s*)adb(?:\.exe)?\s+-s\s+\S+）→ 不动（任务文件里显式写的 SN 优先）。
+  - 否则替换第一个 adb/adb.exe 词（前面不能紧跟 \w . \ /）为 adb -s <serial>；&& 链只改第一个 adb。
+  - 伪延时（timeout /t、ping -n）不匹配 adb → 不动。
+- target_env(serial, base)：设置/清除 ANDROID_SERIAL。
+- 优先级：步骤 target_serial >（GUI Start 时）全局 global_sn 只填 target_serial 为空的步骤 > step 自带 sn（tree 的 t.sn = target_serial or st.sn；_run_tree 再为空则现扫）。
+- 注入点：adb 单条发送（apply_serial）、持久 adb 行（apply_serial）、exe/bat（target_env）、section guard 的退出/看门狗重启命令（guard.set_context(env=target_env(task_serial))）。
+- GUI 三个对话框（Tree/ADB/Exe）都有「目标设备 (SN)」可编辑下拉 + Scan 按钮（_make_device_combo / _device_combo_row），Scan 调 list_adb_devices()（过滤 offline/unauthorized/unknown）。
+
+---
+
+十一、Tree 执行三引擎
+
+11.1 qspr_runner.run_xtt_real（QSPRCli.exe）
+
+- 参数：QSPRCli.exe -runtree <xtt> [-sn SN] [-setGV k v ...] [-v]。
+- .cxtt 先 gzip 解压到 %TEMP%/qspr_cxtt_temp_<pid>.xtt，finally 清理。
+- 子进程用 read_with_stall_detection(..., total_timeout_s=timeout, registry=QSPR_REGISTRY)；fatal verdict → result="Hung", success=False；rc==124 → Hung。
+- parse_qsprcli_output(stdout) 正则解析：
+  - Global Variable Changed: (\S+) = (.*) → global_vars
+  - ==== Folder (Started|Completed): name ==== → folders
+- parse_qsprcli_output(stdout) 正则解析：
+  - Global Variable Changed: (\S+) = (.*) → global_vars
+  - ==== Folder (Started|Completed): name ==== → folders
+  - TestTree Complete : (\S+) → result，success = result.lower()=="passed"
+  - XML Output File : (.+) → xml_output_file
+  - EMAIL_FILE = (.+) → email_file
+
+11.2 qspr_runner.run_xtt_via_qspr（QSPR.exe 命令行开关）
+
+- 启动前 before = find_latest_xml(results_dir)（在 results_dir 递归找最新 .xml，排除 original_backup）。
+- 参数：QSPR.exe <xtt> [/sn SN] [/gv:k=v ...] /runtree /close [/suppressMessages /hide] /mode:auto；show_window=True 时不加 /suppressMessages /hide。
+- 同样用 QSPR_REGISTRY + read_with_stall_detection(total_timeout_s=timeout)（默认 timeout 10800s=3h）；fatal stall → Hung。
+- 结束后 find_latest_xml(results_dir)；若 before is None and xml is not None → result="Passed"，否则 "Completed"，success=True。
+- 注意：results_dir 传的是 DEFAULT_TEST_LOG_DIR（C:\Qualcomm\QSPR\TestLog），而实际 XmlForDB 结果写 C:\Qualcomm\Log\...，所以这里返回的 result 基本是 Completed、xml_output_file 常常是旧文件/空；真正的 XML 由 results_db.find_result_xml(DEFAULT_RESULT_XML_DIR) 另行查找。
+
+11.3 qspr_automation.run_xtt_via_automation（pythonnet 官方自动化接口）
+
+- 延迟 import clr，clr.AddReference(QSPRAutomationInterface.dll)，from QC.QSPRAutomationInterface import Application。
+- Application(not show_window, "", None, 0, QSPR_EXE) 创建 QSPR（第一参 hideQSPRWindow）。
+- 先 SetGlobalVariable 再 OpenXTT。
+- 订阅事件：全局 DebugMessage、GlobalVariableModified；XTT 的 GoNoGoStart、TestStarted、TestDone、SendStatus、GoNoGoDone、GoNoGoDidNotStart、LoggingDone。每个 handler 都 bump() 更新 state["last_event_t"] 并通过 logging 写日志（实时到 GUI），同时追加到 result.event_log。
+- 看门狗线程 每 2s：stop 请求 → 标 running False；若 running 且 now - last_event_t >= hang_silence_s（默认 300s）→ 置 result.hang_detail、running False。没有总时长超时（只要事件在流动，跑多久都行）。
+- qspr.ReceiveQSPRDebugMessages = 1；xtt.SetUUTId(1, serial_number or "123")；xtt.GoNoGo()；主线程轮询 state["running"] 每 1s。
+- 结束后最多等 120s 让 LoggingDone；GetGlobalVariable("DATALOGGING_XMLFILE") 取权威 XML 路径。
+- 结果映射：stopped→Stopped；hung→Hung；bpass 为 None→DidNotStart(未 logging_done)/Completed；bpass 真→Passed；假→Failed。
+- finally：退订所有事件、CloseXTT()、Exit()，最后 taskkill /IM QSPR.exe /T /F 兜底。
+
+---
+
+十二、Tree 后处理链路（CSV / XML / RX / 缓存 / MySQL / 解析工具）
+
+12.1 result_parsing.py
+
+- RESULT_TOOLS_DIR：源码时 qspr_agent/../result_tools；frozen 时 <exe_dir>/result_tools。
+- find_entry_script：目录里顶层 *_Plot.py。
+- list_tools()：返回 {工具名: 目录}（GUI tree 对话框的下拉项来源）。
+- find_newest_csv(dir, since)：since 之后 mtime 最新的 .csv（只认本次运行产生的）。
+- rename_result_csv(raw_csv, sn, tree_name) → <SN>_<tree>_<stamp>.csv（无 SN 则 <tree>_<stamp>.csv）；stamp 从原名 _(\d{12})\.csv$ 提取否则当前时间；非法字符换 _；重名自动加 _2/_3...；重试 5 次（QSPR 可能刚写完还占着文件）。
+- run_parse_tool(tool_dir, raw_csv, plot=True, idle_timeout_s=600)：
+  a. 把 raw CSV 复制进工具目录（因为交付工具用 os.getcwd() 拼输出路径，模拟手工右键流程）。
+  b. 记录目录内文件快照（文件名 + mtime）。
+  c. 子进程 python <entry> -r <basename> -p 1/0，cwd=tool_dir，PYTHONPATH 前置 tool_dir。
+  d. 用队列读线程 + 空闲超时（600s 无输出才判定卡死并 kill），不是墙钟超时（plotly/kaleido 导出可能很久）。
+  e. 结束后比较快照，返回新增/被重写文件（按 mtime 降序，报告最新的在前）。
+  c. 子进程 python <entry> -r <basename> -p 1/0，cwd=tool_dir，PYTHONPATH 前置 tool_dir。
+  d. 用队列读线程 + 空闲超时（600s 无输出才判定卡死并 kill），不是墙钟超时（plotly/kaleido 导出可能很久）。
+  e. 结束后比较快照，返回新增/被重写文件（按 mtime 降序，报告最新的在前）。
+  f. 返回 {ok, out_dir, files, error}，绝不抛异常。
+- parse_after_tree(tree_start_time, tool_dir, ...)：找新 CSV → 改名 → run_parse_tool。
+
+12.2 results_db.py
+
+配置：agent_state/db_config.json，load_db_config()/save_db_config()；字段 enabled, export_csv, host, port, user, password, database, connect_timeout，export_csv 默认 True（一个真实 tree 的 tests CSV 约 20MB），xml_wait_s 默认 10s。
+
+解析层：的 tests CSV 约 20MB），xml_wait_s 默认 10s。
+
+解析层：的 tests CSV 约 20MB），xml_wait_s 默认 10s。
+
+解析层：
+- parse_result_xml(path)：
+  - <Config> 下：UUT_SN, TreeFileName, TreeType, SessionDataGUID, MachineName, StartTime, StopTime, Duration, Result。
+  - 每个 <TEST>：TNAME, RES, TestPath, LOOP_ITERATION, LOOPVALUES/LV/V, TestStartTime, TestStopTime；每个 <ParamResults> 取 N、UOM、V（或 CHAR_V）、LL、UL；若含 <Array> 则每个数组项产出一行参数（I/V/LL/UL）。
+- find_result_xml(since, root_dir=DEFAULT_RESULT_XML_DIR)：递归走 C:\Qualcomm\Log，找含 UserDefine 的 .xml，mtime 晚于 since 的最新一个。
+- wait_result_xml(since, timeout_s=10, poll_s=2)：轮询等待 XmlForDB 落盘；根目录不存在立即返回 None。
+- parse_run_log(log_path)：import qspr_log_to_rx_data as rx → read_hex_dumps(log_path) → build_rows(packets)；出错返回 []。
+
+本地缓存层：
+- collect_tree_results(sn, tree_name, log_path, since, out_dir, xml_path, export_csv, xml_wait_s)：
+  - base = f"{sn}_{tree}_{MMDDYYHHMMSS}"；目标目录默认 out_dir（调用方传 DEFAULT_TEST_LOG_DIR）。
+  - 等/找 XML + 解析运行日志。
+  - export_csv 时写 <base>_tests.csv（列：TestName,Result,TestPath,Loop,ScanParams,ParamName,ParamIndex,Value,LowerLimit,UpperLimit,UOM，每个参数一行）与 <base>_rx.csv（列 rx.RX_HEADER，UTF-8-sig BOM）。
+  - 写缓存 JSON 到 agent_state/result_cache/<base>.json：{created, sn, tree_name, log_path, xml_path, run, tests, rx, synced:False}。
+  - 返回 {ok(tests or rx), xml, tests, rx, csv, cache, error}。
+
+MySQL 同步层：
+- 三张表（首次同步自动建）：
+  - qspr_run（一次 tree 一行：created_at, uut_sn, tree_name, tree_file, machine, start_time, stop_time, duration, result, xml_path, log_path）
+  - qspr_test（每个 XML 参数一行：run_id FK、test_name, result, test_path, loop_index, scan_params, param_name/index/value/limits/uom）
+  - qspr_rx（每条 RX 测量一行：run_id FK, sn, chain, band, rate_mode, channel, cell_power, rssi, rssi_acc, per_value, min_sens）
+- sync_pending(limit=50)：
+  a. prune_retired() 清掉 7 天前的 .synced 残留。
+  b. 配置 enabled 为假或 database 为空 → 返回 ok=False, "database not configured"。
+  c. pymysql.connect(...)（autocommit=False, connect_timeout 默认 5）；连不上 → connect failed，缓存原样保留。
+  d. 建表；对 result_cache/*.json（取前 limit 个）逐个 _insert_payload（run → tests 批量 executemany → rx 批量 executemany），每份单独 commit，失败 rollback 并 break（保留缓存下次重试）。
+  e. 成功后删除缓存文件；删不掉（被占用）则改名为 .synced（后续 _pending_files 只认 .json，自动跳过）。
+- 触发时机：GUI 每轮结束 _on_worker_finished → _sync_results_quietly() 后台线程跑 sync_pending()；菜单 立即同步结果到数据库 也手动触发并弹框。
+
+12.3 qspr_log_to_rx_data.py（RX 数据怎么从日志来）
+
+输入是本工具自己的运行日志里 [persistent] 前缀的纯十六进制行（HEX_DUMP_RE = \[persistent\] ((?:[0-9A-F]{2} )+[0-9A-F]{2})\s*$）——即 _pump_persistent_output/ready 读取阶段把 ftmdaemon 输出的 TLV hex dump 记进日志。
+
+- 一次测量周期包长：600 请求（16B FTM 头 + 584B payload，带 channel/MCS 扫描参数）、584（payload 重发）、728 响应（测量报告）；其它 76/92 是 ack/保活，忽略。
+- 600B 请求：parse_request 用 TLV 从 offset 44 走 (id, magic, value) 12 字节表找 tlv_id==54 得 channel；req[0x144] 得 MCS。
+- 728B 响应：total=i32(0x48)、good=i32(0x54)、rssi=i32(0xC0)、evm[n]=i32(0x188+4n)。
+- build_rows(packets, chain='SISO_ANT1')：
+  - 600B 请求与 728B 响应按索引配对（数量不等时打 stderr 警告）。
+  - channel 缺失沿用上一次；(channel, mcs) 变化 → 重置功率扫描索引 sweep_index=0。
+  - cell_power = -50 - sweep_index（每次 -1 dBm）。
+  - PER = clamp((200 - good)/200*100, 0, 100)（固定按 200 包算，非 total）。
+  - Band = band_of(channel)（2.4GHz/5GHz/6GHz）；RateMode = "11AX_HE20_MCS{}".format(mcs-20)（MCS 21/23/25/27 → MCS1/3/5/7）；RSSIAccuracy = rssi - cell_power。
+  - 每个 (channel,mcs) 组：MinSensitivity = PER ≤ 10 的最低 cell_power，全失败则取 PER 最低点；该组每行重复。
+- RX_HEADER = ['SN','Chain','Band','RateMode','Channel','MinSensitivity','CellPower','Rssi','RSSIAccuracy','PER','QCT_REF_Sens']；SN 空，QCT_REF_Sens 空；fmt_num 按 QDART 风格格式化数字。
+- 独立 CLI：python qspr_log_to_rx_data.py <log> [-o out.csv]，默认写 <log>_rx_data.csv。
+
+---
+
+十三、自然语言生成树（nlp_generator.py）
+
+- 关键词表：TECHNOLOGY_KEYWORDS（wlan/bt）、TEST_INTENT_KEYWORDS（intent → 正则 → TestName 片段）、INTENT_TEST_KEYWORDS（intent → 保留的 TestName 关键词）、KEEP_TEST_TOOLS（Set*/Enable*/Connect*/Sleep… 工具测试始终保留，保证树可跑）、DROP_TEST_HINTS（xtal/persist/otp 等默认丢弃）。
+- XttLibrary：扫描参考目录的所有 .xtt/.cxtt，按 DotNetTest/DotNetProperties/TestName 索引节点，记录模板根 _template。
+- TemplateLibrary：加载参考树的完整层级模板（theRootTest → FolderTest），pick(tech) 选模板（BT 优先 as10_bt_tx/bluetooth，WLAN 优先 wlan*all*）。
+- GuidRemapper：克隆子树时重新生成所有 Index/OriginalIndex GUID，并把 LoopLinks/TestIndex 交叉引用一致重映射。
+- NlpTreeGenerator.generate(text, output_dir, fmt, tree_name)：
+  a. detect_technology(text)、detect_intents(text)。
+  b. 选模板 → deepcopy(tpl.doc_root)。
+  c. 收集命中 intent 的测试关键词（rx_sensitivity 额外带上 rssi 关键词）。
+  d. 递归剪枝 _prune_folder：叶子文件夹只保留匹配 intent 的 DotNetTest + 非 DROP_TEST_HINTS 的工具测试；结构性文件夹只在有保留后代时保留；setup/shutdown/tpl3logging* 路径总是保留。
+  e. 重新生成 GUID；更新 RootProperties/TestName 与 NumberOfTests。
+  f. 写 <root_name>.xtt（UTF-8 BOM，模拟参考文件），fmt=="cxtt" 时再 gzip 写 .cxtt。
+- 请求保存：save_request/open_request/default_request_path，默认目录 nlp_requests/。
+- GUI 的 Chatbox OK 调它生成 .xtt 并自动加一个 tree Step（sn=global_sn）。
+
+---
+
+十四、日志系统（logging_setup.py）
+
+- 自定义级别：STATE=35 ITEM=36 BREAK=37 PASS=38 FAIL=39；LOGVERDICT={True:PASS, False:FAIL, None:STATE}。
+- LOGFORMAT = '%(asctime)s %(levelname)s:%(name)s [%(filename)s:%(funcName)s:%(lineno)d] %(message)s'。
+- logs_dir()：<app_base_dir>/logs。
+- setup_logging(run_name="qspr")：先 close_logging()；把 httpx/httpcore/openai/urllib3 调到 WARNING；建 <时间戳>_<run_name>.log 的 FileHandler(mode='w') 挂到根 logger；返回路径。
+- close_logging()：摘除并关闭根 logger 上所有 FileHandler（保留 GUI 的 SignalLogHandler）。
+- GUI 每轮：_begin_run_log() 调 setup_logging，拿到路径后 EXECUTOR.set_log_path(path)（RX 解析源）；_close_run_log() 写结束标记。
+- 每个模块用 logging.getLogger('AdbTool' / 'AdbMemory' / 'AgentTools' / 'AgentGraph' / 'AgentWorker' / 'SectionGuard' / 'AgentResults' / 'Stall' / 'QSPRGui' ...)，靠根 handler 同时进文件与 GUI。
+
+---
+
+十五、进程注册表（process_registry.py）
+
+- ProcessRegistry（单例 REGISTRY）：register(proc, tag, section_id)、unregister(pid)、get、snapshot、live_section(section_id)（该 section 下仍存活进程）。
+- _kill_pid：taskkill /PID <pid> /T /F（杀进程树），失败回退 os.kill(9)。
+- _kill_image：taskkill /IM <image> /T /F。
+- kill_all(runner_images=None, except_sections=False)：杀掉所有已注册且仍存活的进程（except_sections=True 时跳过 section 标记进程），再按镜像名杀 QSPR.exe/QSPRCli.exe（这些是 qspr_runner 内部起的、无法在此注册的进程）。
+- kill_section(section_id)：只杀该 section 标记的存活进程（用于场景关闭，精准不误伤全局）。
+- 使用点：adb_tool._raw_send（tag="adb"）、tools._run_proc、tools._launch_persistent（tag="persistent", section_id）、section_guard._restart_persistent。
+
+---
+
+十六、GUI 细节（qspr_gui.py）
+
+16.1 任务列表页
+
+- 添加按钮：Add Tree / Add ADB Command / Add Program/Script / Add Delay / Scan DUT。
+- QListWidget：多选、双击编辑、行首复选框（_on_item_changed 改 Step.enabled 并把禁用行灰显）、Ctrl+C/V 复制粘贴（内部剪贴板存 to_dict()）、Move Up/Down、Remove Selected。
+- 行背景色：按类型 TYPE_COLORS（tree 浅蓝 / adb 浅橙 / exe 浅绿 / delay 浅沙），执行中 STATUS_COLORS（running 黄、passed 绿、failed 红）；禁用灰 #808080；item.data(32) 记住基础色以便恢复 pending。
+- 进度条：按 Step.weight 加权计算已完成比例（只算 enabled 的 run_steps）。
+- 执行区：Tree engine 下拉（默认 automation，另 qspr/qsprcli）、Start、Stop。
+
+16.2 三个对话框
+
+- Add/Edit Tree：文件选择、目标设备下拉+Scan、显示名（默认自动跟随 [SN] 文件名，用户手改后停止跟随）、Timeout、显示 QSPR 窗口、结果解析工具下拉（list_tools()）。SN 占位 "1234" 视为未扫描/空。
+- Add/Edit ADB Command(s)：QPlainTextEdit 多行自动增高（80~320px）；OK 时 CommandInput().classify(text) 把所有行合成一个 adb Step（command="\n".join(cmds)，commands=cmds，persistent_commands 记录语料库判为 persistent 的行及其 ready 标记）；目标设备、Desense 场景边界（无/enter/exit）、退出验证命令、场景名称。exit 且命令为空时生成一个空命令 Step 仅做场景关闭。
+- Add/Edit Program/Script：路径、参数、目标设备、persistent 复选框、ready marker、场景边界、退出验证、场景名称。Step（command="\n".join(cmds)，commands=cmds，persistent_commands 记录语料库判为 persistent 的行及其 ready 标记）；目标设备、Desense 场景边界（无/enter/exit）、退出验证命令、场景名称。exit 且命令为空时生成一个空命令 Step 仅做场景关闭。
+- Add/Edit Program/Script：路径、参数、目标设备、persistent 复选框、ready marker、场景边界、退出验证、场景名称。
+- Add/Edit Delay：秒数。
+- CommandInput.split()：换行归一（\r\n/\r→\n）、去首尾空白、丢空行；MAX_COMMAND_LEN=500 只告警不拒绝。
+
+16.3 Monitor 页
+
+log_box（QTextEdit）与 result_box，_on_log 直接把 worker 发来的格式化行 append；_on_agent_decision 写 [Agent 决策] 到日志与 result_box。
+
+16.4 Graph 页
+
+- GraphFlowView：QGraphicsView 画固定节点图（GRAPH_LAYOUT/GRAPH_EDGES：START/planner/executor/advance/diagnose/report/END），按 on_node enter/done 上色并高亮实际走过的边。
+- 当前任务子流程：build_subflow 根据 executor 发的模板节点/边动态重绘（on_substep 的 enter/done/fail/skip 逐节点点亮，fail 时把到 verdict/done 的边标红）。
+- 任务链 chips + 说明行（当前步骤/下一步/通过前进失败进 diagnose）。
+
+16.5 Start → Stop 流程
+
+_start()：
+1. 无步骤或全禁用时提示；run_steps = [启用的 steps]；记录 _run_index_map（worker 索引 → 完整列表行号）。
+2. 把当前 tree_engine_combo 的值写入每个 tree step 的 tree_runner。
+3. 全局 SN 填充：if global_sn and not st.target_serial: st.target_serial = global_sn；tree 的 sn 同理。
+4. 清日志/状态/角标；_refresh_list()；_begin_run_log()。
+5. 创建 AgentWorker(run_steps, max_retries=3, thread_id="qspr")，连接全部信号：
+   - log_signal→_on_log；decision_signal→_on_agent_decision；node_signal→_on_graph_node；substep_signal→graph_widget.on_substep；section_signal→_on_section_event；
+   - step_started/finished→_on_step_started/_on_step_finished（按 _list_index 映射回完整列表上色）+ graph 的 on_step；
+   - progress→_on_progress；all_done→_on_all_done；finished_sig→_on_worker_finished。
+6. graph_widget.reset(run_steps 的 label)；_set_running(True)（禁用添加/移动/删除等）；worker.start()。
+
+_stop()：确认弹窗 → worker.request_stop()（先杀所有注册进程 + QSPR 镜像，再置 stop 事件）。
+
+_on_worker_finished()：flush 所有根 logger handler（防止队列记录丢失）→ _close_run_log() → 状态 Idle → 进度 100% → _sync_results_quietly() 后台同步 MySQL。
+
+16.6 持久化
+
+- 任务列表文件：{"version":1,"steps":[Step.to_dict()...]}，UTF-8 JSON。
+- 上次打开路径：QSettings("Goertek","QSPRRunner").value("last_tasklist")，启动自动重开。
+
+---
+
+十七、打包与路径解析
+
+- paths.app_base_dir() = os.path.dirname(os.path.abspath(sys.argv[0])) —— 对源码运行和 PyInstaller/Nuitka 打包后的 exe 都指向真实 exe 所在目录（__file__ 打包后会在 _internal/临时目录）。
+- paths.agent_state_dir() 解析顺序：<exe目录>/agent_state（非空）→ <模块目录>/../agent_state（非空）→ 创建 <exe目录>/agent_state。用于 adb_memory.json / adb_learned.json / mark_library.json / db_config.json / result_cache/ / agent.db。
+- 外部路径均可环境变量覆盖：QSPR_QDART_BIN_DIR、QSPR_TEST_LOG_DIR、QSPR_RESULT_XML_DIR。
+- QSPR-Agent.spec：collect_all langgraph / langgraph_checkpoint_sqlite / langchain_openai / clr_loader / openpyxl / pythonnet / pymysql；hiddenimports clr、qspr_log_to_rx_data；排除 PyQt5/tkinter/matplotlib/numpy/pandas 等；onedir。
+- make_release.bat：读 VERSION 末位 +1 → _pack_helper.py 写 _version.py → PyInstaller onedir 输出 dist2/QSPR-Agent → 复制已知良好的 VC 运行库（防 DLL 混用崩溃）→ 复制 agent_state/*.json、result_tools/、example.qsprtask → _pack_helper.py --zip-only 生成 releases/QSPR-Agent-vX.Y.Z.zip。
+
+---
+
+十八、一次完整运行的端到端时序
+
+以「进入 FTM 场景 → tree ×N → 退出」为例：
+
+1. GUI 用户点 Start：_begin_run_log() 创建 logs/<ts>_qspr.log，EXECUTOR.set_log_path(path)；AgentWorker.start()。
+以「进入 FTM 场景 → tree ×N → 退出」为例：
+
+1. GUI 用户点 Start：_begin_run_log() 创建 logs/<ts>_qspr.log，EXECUTOR.set_log_path(path)；AgentWorker.start()。
+2. Worker _run()：Step→AgentTask，mark_library.reload()，挂 SignalLogHandler，graph.run_agent。
+3. 图 planner 直接通过 → executor 处理第 1 个任务（adb 多行 enter，section_role="enter"）：
+   - TaskExecutor._run_adb → _handle_section_role 建 section、发 step_map 与 live 事件（GUI 给该行加角标）→ _run_adb_inner 逐行执行：普通行 apply_serial 后 send_command（判定流水线 + 自愈阶梯）；adb shell "ftmdaemon -n -dd" 被识别为 persistent → _launch_persistent 启动后台进程、等 ready 标记、随后 _pump_persistent_output 把输出逐行 [persistent] 记入日志。
+   - guard 看门狗开始每 10s 巡检该 section 进程。
+4. advance → executor 处理 tree 任务（tree_runner="automation" 默认）：
+   - 检查 section 存活 → 校验 xtt 存在 → run_xtt_via_automation 驱动 QSPR 并实时上报每个 test item → 返回 Passed/Failed 与 XML 路径。
+   - _rename_tree_csv 把 C:\Qualcomm\QSPR\TestLog\<SN>_<stamp>.csv 改名为 <SN>_<tree>_<stamp>.csv。
+   - _collect_tree_results：轮询 C:\Qualcomm\Log\...\UserDefine-*.xml（最多 10s）→ 解析 tests；parse_run_log 从本轮日志里的 [persistent] hex dump 解析 RX 行 → 写 <SN>_<tree>_<stamp>_tests.csv / _rx.csv → 写 agent_state/result_cache/<base>.json。
+   - _parse_tree_results：若配置了解析工具，子进程跑 result_tools/<工具>/*_Plot.py -r <csv> -p 1 生成报告。
+5. advance → 第 N 个 tree 同理；最后 exit 任务：执行退出命令后 _finalize_section_exit → close_section（kill_section + 可选 verify，重试 3 次）→ 角标 closed。
+6. 全部结束 → report：overall_ok = 所有任务 passed；all_done 触发 GUI _on_all_done。
+7. Worker finally：guard.shutdown() 兜底关闭任何残留场景；_on_worker_finished flush 日志、关闭日志文件、后台线程 sync_pending() 把缓存 JSON 写入 MySQL（三张表）并清理缓存文件。
+8. 任何步骤失败（自愈阶梯耗尽）→ diagnose：LLM 决定 retry/adjust/skip/stop，critical 任务失败则跳到下一个 critical 或终止整轮；用户 Stop 则先 kill_all 杀光进程再让图收尾。
+
+---
+
+十九、设计要点与值得注意的边界
+
+1. 判定优先级：固定规则只对明确错误/非零 rc 直接定论；rc==0 不直接判通过，而是继续走记忆→人工→LLM→待定，这是为了捕捉「rc=0 但输出异常/命令没生效」的情况。
+2. LLM 永不成为单点故障：判定失败回退 pending-pass-by-default，diagnose 失败回退策略 retry/skip，planner 无参考树时降级。
+3. 可视化/后处理全部"永不失败测试"：_emit_sub、结果收集、CSV 改名、解析工具、DB 同步都包在 try/except 里，只记日志。
+4. 管道排空：常驻进程无论是否有 ready 标记都必须持续读 stdout（_pump_persistent_output），否则设备侧反压；同时这些 [persistent] 行正是 RX 解析的输入。
+5. 多设备注入在执行期完成（apply_serial/target_env），不写进任务文件，保持任务文件可跨台位复用。
+6. 已知小边界：
+   - run_xtt_via_qspr 在 DEFAULT_TEST_LOG_DIR 找 XML，而 XmlForDB 实际写 C:\Qualcomm\Log，因此其 result/xml_output_file 参考价值有限，真正 XML 由 results_db 解析。
+   - diagnose 的 adjust 只改 task.command，不改 task.commands；对多行 adb 任务实际不生效。
+   - AdbMemory.record_success 的 verify 字段从未被写入，verify_state 实际总是返回 None。
+   - reboot_device 的 _wait_device_online 未传 serial，多设备时只要任意一台在线就算恢复。
+   - section_guard 看门狗通过「该 section 是否还有任何存活进程」判断存活，对"每段多个常驻进程只死一个"的场景识别不到（代码注释已承认）。
+   - result_processor.py 是早期独立模块，当前主链路已不再调用（注释/文档里仍残留）。
+   - qspr_gui.py 的 application 引擎依赖 pythonnet/clr，仅在打包/venv 环境可用；失效时运行时会由 worker 的 log_signal 报错。
+
+---
+
+一句话总结：这个软件是「PySide6 任务编排 + LangGraph 智能体决策 + 自愈式 adb 执行 + 卡死检测 + 多设备注入 + Desense 场景看门狗 + QSPR 三引擎 + CSV/XML/RX 结果解析与 MySQL 归档」的组合体；所有外部工具路径、状态持久化（agent_state/）、日志（logs/）都围绕 paths.py 的 app_base_dir() 统一解析，从而同时兼容源码运行与 PyInstaller onedir 发布。
