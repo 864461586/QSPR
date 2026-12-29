@@ -1,0 +1,758 @@
+import subprocess
+import sys
+
+
+def install_package(package_name):
+    subprocess.check_call([sys.executable, '-m', 'pip', 'install', package_name])
+
+
+required_packages = {
+    'tkinter': None,
+    'pandas': 'pandas',
+    'subprocess': None,
+    'threading': None,
+    'tkinter.messagebox': None,
+    'sys': None,
+    'os': None,
+    'openpyxl': 'openpyxl',
+}
+
+for import_name, package_name in required_packages.items():
+    try:
+        __import__(import_name.split('.')[0])
+    except ImportError as e:
+        if package_name:
+            print(f'{import_name} is not installed. Installing {package_name}...')
+            install_package(package_name)
+
+            try:
+                __import__(import_name.split('.')[0])
+            except ImportError:
+                print(f'Failed to install and import {import_name}. Please check your environment.')
+                raise e
+        else:
+            print(f'Failed to import standard library module: {import_name}. Please ensure your Python environment is set up correctly.')
+            raise e
+
+import tkinter as tk
+import threading
+import tkinter.messagebox
+import pandas as pd
+import os
+from tkinter import font
+import time
+
+
+class WiFiConfigGUI:
+
+    def __init__(self, master):
+        self.master = master
+        master.title('Wi-Fi Configuration')
+        master.geometry('820x820')
+
+        large_font = font.Font(family='Helvetica', size=10, weight='bold')
+
+        self.output_text = tk.Text(master, wrap='word', height=50, width=50)
+        self.output_text.grid(row=0, column=0, rowspan=50, pady=5, padx=10, sticky='nsew')
+
+        sys.stdout = TextRedirector(self.output_text, 'stdout')
+        sys.stderr = TextRedirector(self.output_text, 'stderr')
+
+        self.project_var = tk.StringVar()
+        self.band_var = tk.StringVar()
+        self.mode_var = tk.StringVar()
+        self.data_rate_var = tk.StringVar()
+        self.bw_var = tk.StringVar()
+        self.tx_chain_var = tk.StringVar()
+        self.ru_size_var = tk.StringVar()
+        self.ru_index_var = tk.StringVar()
+        self.tx_frequency_var = tk.StringVar()
+        self.ps_entry = tk.Entry(master)
+        self.bt_packet_type_var = tk.StringVar()
+        self.bt_tx_type_var = tk.StringVar()
+        self.bt_freq_entry = tk.Entry(master)
+        self.bt_pl_entry = tk.Entry(master)
+
+        self.init_widgets(large_font)
+
+        self.band_var.trace_add('write', self.update_all)
+        self.mode_var.trace_add('write', self.update_after_mode)
+        self.bw_var.trace_add('write', self.update_after_bw)
+        self.ru_size_var.trace_add('write', self.update_ru_index_options)
+
+    def init_widgets(self, large_font):
+        self.init_project_dropdown()
+        self.init_band_dropdown()
+        self.init_mode_dropdown()
+        self.init_data_rate_dropdown()
+        self.init_bw_dropdown()
+        self.init_tx_chain_dropdown()
+        self.init_ru_size_dropdown()
+        self.init_ru_index_dropdown()
+        self.init_tx_frequency_dropdown()
+        self.init_ps_entry()
+        self.init_bt_packet_type_dropdown()
+        self.init_bt_tx_type_dropdown()
+        self.init_bt_freq_entry()
+        self.init_bt_pl_entry()
+
+        wlan_label = tk.Label(self.master, text='WLAN', font=large_font)
+        wlan_label.grid(row=0, column=1, columnspan=2, pady=5, sticky='w')
+        init_wlan_button = tk.Button(self.master, text='Initialize WLAN', command=self.initialize_wlan, anchor='w')
+        init_wlan_button.grid(row=11, column=1, pady=2, padx=5, sticky='w')
+        stop_wlan_tx_button = tk.Button(self.master, text='Stop_Tx', command=self.stop_tx, anchor='w')
+        stop_wlan_tx_button.grid(row=11, column=2, pady=2, padx=5, sticky='w')
+        start_wlan_tx_button = tk.Button(self.master, text='Start_Tx', command=self.start_tx, anchor='w')
+        start_wlan_tx_button.grid(row=12, column=2, pady=2, padx=5, sticky='w')
+        reboot_dut_button = tk.Button(self.master, text='Reboot DUT', command=self.reboot_dut, anchor='w')
+        reboot_dut_button.grid(row=12, column=1, pady=2, padx=5, sticky='w')
+        separator = tk.Label(self.master, text='============================================================')
+        separator.grid(row=13, column=1, columnspan=3, pady=10)
+        bt_label = tk.Label(self.master, text='BT / BLE', font=large_font)
+        bt_label.grid(row=14, column=1, columnspan=2, pady=5, sticky='w')
+        init_bt_button = tk.Button(self.master, text='Initialize BT/BLE', command=self.initialize_bt, anchor='w')
+        init_bt_button.grid(row=19, column=1, pady=2, padx=5, sticky='w')
+        stop_bt_tx_button = tk.Button(self.master, text='Stop_Tx', command=self.stop_bt_tx, anchor='w')
+        stop_bt_tx_button.grid(row=19, column=2, pady=2, padx=5, sticky='w')
+        start_tx_button = tk.Button(self.master, text='Start_Tx', command=self.start_bt_tx, anchor='w')
+        start_tx_button.grid(row=20, column=2, pady=2, padx=5, sticky='w')
+
+    def init_project_dropdown(self):
+        project_label = tk.Label(self.master, text='Project:', anchor='w')
+        project_label.grid(row=1, column=1, pady=2, padx=5, sticky='w')
+        project_options = ['Smart_Glasses', 'VR']
+        self.project_var.set('Smart_Glasses')
+        project_dropdown = tk.OptionMenu(self.master, self.project_var, *project_options, command=self.update_all)
+        project_dropdown.grid(row=1, column=2, pady=2, padx=5, sticky='w')
+
+    def init_band_dropdown(self):
+        band_label = tk.Label(self.master, text='WLAN_Band:', anchor='w')
+        band_label.grid(row=2, column=1, pady=2, padx=5, sticky='w')
+        band_options = ['2.4GHz', '5GHz', '6GHz']
+        self.band_var.set('Select WLAN')
+        self.band_dropdown = tk.OptionMenu(self.master, self.band_var, *band_options, command=self.update_all)
+        self.band_dropdown.grid(row=2, column=2, pady=2, padx=5, sticky='w')
+
+    def init_mode_dropdown(self):
+        mode_label = tk.Label(self.master, text='Mode:', anchor='w')
+        mode_label.grid(row=3, column=1, pady=2, padx=5, sticky='w')
+        self.mode_var.set('Select Mode')
+        self.mode_dropdown = tk.OptionMenu(self.master, self.mode_var, '', command=self.update_after_mode)
+        self.mode_dropdown.grid(row=3, column=2, pady=2, padx=5, sticky='w')
+
+    def init_data_rate_dropdown(self):
+        data_rate_label = tk.Label(self.master, text='Data Rate:', anchor='w')
+        data_rate_label.grid(row=4, column=1, pady=2, padx=5, sticky='w')
+        data_rate_options = ['MCS0']
+        self.data_rate_var.set('Select Data Rate')
+        self.data_rate_dropdown = tk.OptionMenu(self.master, self.data_rate_var, *data_rate_options)
+        self.data_rate_dropdown.grid(row=4, column=2, pady=2, padx=5, sticky='w')
+
+    def init_bw_dropdown(self):
+        bw_label = tk.Label(self.master, text='Band_Width:', anchor='w')
+        bw_label.grid(row=5, column=1, pady=2, padx=5, sticky='w')
+        self.bw_var.set('20MHz')
+        self.bw_dropdown = tk.OptionMenu(self.master, self.bw_var, '', command=self.update_after_bw)
+        self.bw_dropdown.grid(row=5, column=2, pady=2, padx=5, sticky='w')
+
+    def init_tx_chain_dropdown(self):
+        tx_chain_label = tk.Label(self.master, text='tx_chain:', anchor='w')
+        tx_chain_label.grid(row=6, column=1, pady=2, padx=5, sticky='w')
+        tx_chain_options = ['Tx0', 'Tx1', 'Tx0+1']
+        self.tx_chain_var.set('Tx0')
+        tx_chain_dropdown = tk.OptionMenu(self.master, self.tx_chain_var, *tx_chain_options)
+        tx_chain_dropdown.grid(row=6, column=2, pady=2, padx=5, sticky='w')
+
+    def init_ru_size_dropdown(self):
+        ru_size_label = tk.Label(self.master, text='Ru_size:', anchor='w')
+        ru_size_label.grid(row=7, column=1, pady=2, padx=5, sticky='w')
+        self.ru_size_var.set('Select Ru_size')
+        self.ru_size_dropdown = tk.OptionMenu(self.master, self.ru_size_var, '', command=self.update_ru_index_options)
+        self.ru_size_dropdown.grid(row=7, column=2, pady=2, padx=5, sticky='w')
+
+    def init_ru_index_dropdown(self):
+        ru_index_label = tk.Label(self.master, text='Ru_index/Punc_index:', anchor='w')
+        ru_index_label.grid(row=8, column=1, pady=2, padx=5, sticky='w')
+        self.ru_index_var.set('Select Ru_index/Punc_index')
+        self.ru_index_dropdown = tk.OptionMenu(self.master, self.ru_index_var, '')
+        self.ru_index_dropdown.grid(row=8, column=2, pady=2, padx=5, sticky='w')
+
+    def init_tx_frequency_dropdown(self):
+        self.tx_frequency_label = tk.Label(self.master, text='Tx_Frequency(MHz):', anchor='w')
+        self.tx_frequency_label.grid(row=9, column=1, pady=2, padx=5, sticky='w')
+        self.tx_frequency_var.set('Select Tx_Frequency')
+        self.tx_frequency_dropdown = tk.OptionMenu(self.master, self.tx_frequency_var, '')
+        self.tx_frequency_dropdown.grid(row=9, column=2, pady=2, padx=5, sticky='w')
+
+    def init_ps_entry(self):
+        ps_label = tk.Label(self.master, text='Power Setting:', anchor='w')
+        ps_label.grid(row=10, column=1, pady=2, padx=5, sticky='w')
+        self.ps_entry = tk.Entry(self.master)
+        self.ps_entry.insert(0, '16')
+        self.ps_entry.grid(row=10, column=2, pady=2, padx=5, sticky='w')
+
+    def init_bt_packet_type_dropdown(self):
+        self.bt_packet_type_label = tk.Label(self.master, text='Packet Type:', anchor='w')
+        self.bt_packet_type_label.grid(row=15, column=1, pady=2, padx=5, sticky='w')
+        self.bt_packet_type_var.set('DH5')
+        self.bt_packet_type_dropdown = tk.OptionMenu(
+            self.master, self.bt_packet_type_var,
+            'DH1', 'DH3', 'DH5', '2DH1', '2DH3', '2DH5', '3DH1', '3DH3', '3DH5', 'LE1M', 'LE2M')
+        self.bt_packet_type_dropdown.grid(row=15, column=2, pady=2, padx=5, sticky='w')
+
+    def init_bt_tx_type_dropdown(self):
+        self.bt_tx_type_label = tk.Label(self.master, text='Transmit Type:', anchor='w')
+        self.bt_tx_type_label.grid(row=16, column=1, pady=2, padx=5, sticky='w')
+        self.bt_tx_type_var.set('Tx_Burst')
+        self.bt_tx_type_dropdown = tk.OptionMenu(self.master, self.bt_tx_type_var, 'Tx_Burst', 'Rx_Burst', 'Hopping')
+        self.bt_tx_type_dropdown.grid(row=16, column=2, pady=2, padx=5, sticky='w')
+
+    def init_bt_freq_entry(self):
+        bt_freq_label = tk.Label(self.master, text='Tx Frequency(MHz):', anchor='w')
+        bt_freq_label.grid(row=17, column=1, pady=2, padx=5, sticky='w')
+        self.bt_freq_entry = tk.Entry(self.master)
+        self.bt_freq_entry.insert(0, '2402')
+        self.bt_freq_entry.grid(row=17, column=2, pady=2, padx=5, sticky='w')
+
+    def init_bt_pl_entry(self):
+        bt_pl_label = tk.Label(self.master, text='Power Level(0~11):', anchor='w')
+        bt_pl_label.grid(row=18, column=1, pady=2, padx=5, sticky='w')
+        self.bt_pl_entry = tk.Entry(self.master)
+        self.bt_pl_entry.insert(0, '9')
+        self.bt_pl_entry.grid(row=18, column=2, pady=2, padx=5, sticky='w')
+
+    def update_all(self, *args):
+        self.update_mode_options()
+        self.update_bw_options()
+        self.update_frequency_options()
+        self.update_ru_size_options()
+        self.update_ru_index_options()
+
+    def update_after_bw(self, *args):
+        self.update_frequency_options()
+        self.update_ru_size_options()
+        self.update_ru_index_options()
+
+    def update_after_mode(self, *args):
+        self.update_bw_options()
+        self.update_data_rate_options()
+        self.update_ru_index_options()
+        self.update_ru_size_options()
+
+    def update_frequency_options(self, *args):
+        selected_band = self.band_var.get()
+        selected_bw = self.bw_var.get()
+
+        frequency_options_dict = {
+            ('2.4GHz', '20MHz'): [str(freq) for freq in range(2412, 2473, 5)],
+            ('2.4GHz', '40MHz'): [str(freq) for freq in range(2422, 2463, 5)],
+            ('5GHz', '20MHz'): [str(freq) for freq in range(5180, 5321, 20)] + [str(freq) for freq in range(5500, 5721, 20)] + [str(freq) for freq in range(5745, 5826, 20)],
+            ('5GHz', '40MHz'): [str(freq) for freq in range(5190, 5311, 40)] + [str(freq) for freq in range(5510, 5711, 40)] + ['5755', '5795'],
+            ('5GHz', '80MHz'): ['5210', '5290', '5530', '5610', '5690', '5775'],
+            ('5GHz', '160MHz'): ['5250', '5570'],
+            ('5GHz', '320MHz'): ['5650'],
+            ('6GHz', '20MHz'): [str(freq) for freq in range(5955, 7116, 20)],
+            ('6GHz', '40MHz'): [str(freq) for freq in range(5965, 7086, 40)],
+            ('6GHz', '80MHz'): [str(freq) for freq in range(5985, 7026, 80)],
+            ('6GHz', '160MHz'): [str(freq) for freq in range(6025, 6986, 160)],
+            ('6GHz', '320MHz'): [str(freq) for freq in range(6105, 6906, 320)],
+        }
+
+        frequency_options = frequency_options_dict.get((selected_band, selected_bw), [])
+        self.tx_frequency_var.set('Select_Frequency')
+        menu = self.tx_frequency_dropdown['menu']
+        menu.delete(0, 'end')
+        for option in frequency_options:
+            menu.add_command(label=option, command=lambda value=option: self.tx_frequency_var.set(value))
+
+    def update_mode_options(self, *args):
+        selected_project = self.project_var.get()
+        selected_band = self.band_var.get()
+
+        band_mode_options_dict = {
+            'Smart_Glasses': {
+                '2.4GHz': ['11b', '11g', '11n', '11ac', '11ax_SU', '11ax_RU', '11be_SU', '11be_RU', '11be_MRU'],
+                '5GHz': ['11a', '11n', '11ac', '11ax_SU', '11ax_RU', '11be_SU', '11be_RU', '11be_MRU', '11be_Punc'],
+                '6GHz': ['11a', '11ax_SU', '11ax_RU', '11be_SU', '11be_RU', '11be_MRU', '11be_Punc'],
+            },
+            'VR': {
+                '2.4GHz': ['11b', '11g', '11n', '11ac', '11ax_SU', '11ax_RU'],
+                '5GHz': ['11a', '11n', '11ac', '11ax_SU', '11ax_RU'],
+                '6GHz': ['11a', '11ax_SU', '11ax_RU'],
+            },
+        }
+
+        mode_options = band_mode_options_dict.get(selected_project, {}).get(selected_band, [])
+        current_mode = self.mode_var.get()
+        self.mode_var.set('Select Mode')
+        menu = self.mode_dropdown['menu']
+        menu.delete(0, 'end')
+        for option in mode_options:
+            menu.add_command(label=option, command=lambda value=option: self.mode_var.set(value))
+        if current_mode in mode_options:
+            self.mode_var.set(current_mode)
+
+    def update_data_rate_options(self, *args):
+        selected_mode = self.mode_var.get()
+        if selected_mode == '11b':
+            data_rate_options = ['Long_1Mbps', 'Long_2Mbps', 'Long_5.5Mbps', 'Long_11Mbps', 'Short_2Mbps', 'Short_5.5Mbps', 'Short_11Mbps', 'CW']
+        elif selected_mode in ('11a', '11g'):
+            data_rate_options = ['6Mbps', '9Mbps', '12Mbps', '18Mbps', '24Mbps', '36Mbps', '48Mbps', '54Mbps', 'CW']
+        else:
+            data_rate_options = ['MCS_0', 'MCS_1', 'MCS_2', 'MCS_3', 'MCS_4', 'MCS_5', 'MCS_6', 'MCS_7', 'MCS_8', 'MCS_9', 'MCS_10', 'MCS_11', 'MCS_12', 'MCS_13', 'MCS_14', 'MCS_15', 'CW']
+
+        menu = self.data_rate_dropdown['menu']
+        menu.delete(0, 'end')
+        for option in data_rate_options:
+            menu.add_command(label=option, command=lambda value=option: self.data_rate_var.set(value))
+        self.data_rate_var.set(data_rate_options[0])
+
+    def update_bw_options(self, *args):
+        selected_band = self.band_var.get()
+        selected_mode = self.mode_var.get()
+        bw_options = []
+        if selected_band == '2.4GHz':
+            bw_options = ['20MHz'] if selected_mode in ('11b', '11g') else ['20MHz', '40MHz']
+        elif selected_band in ('5GHz', '6GHz'):
+            if selected_mode == '11a':
+                bw_options = ['20MHz']
+            elif selected_mode in ('11ax_SU', '11ax_RU'):
+                bw_options = ['20MHz', '40MHz', '80MHz', '160MHz']
+            elif selected_mode == '11be_Punc':
+                bw_options = ['80MHz', '160MHz', '320MHz']
+            else:
+                bw_options = ['20MHz', '40MHz', '80MHz', '160MHz', '320MHz']
+        menu = self.bw_dropdown['menu']
+        menu.delete(0, 'end')
+        for option in bw_options:
+            menu.add_command(label=option, command=lambda value=option: self.bw_var.set(value))
+
+    def update_ru_size_options(self, *args):
+        selected_bw = self.bw_var.get()
+        selected_mode = self.mode_var.get()
+
+        ru_size_options_dict = {
+            '20MHz': {
+                '11ax_RU': ['26', '52', '106', '242'],
+                '11be_RU': ['26', '52', '106', '242'],
+                '11be_MRU': ['52_26', '106_26'],
+            },
+            '40MHz': {
+                '11ax_RU': ['26', '52', '106', '242', '484'],
+                '11be_RU': ['26', '52', '106', '242', '484'],
+                '11be_MRU': ['52_26', '106_26'],
+            },
+            '80MHz': {
+                '11ax_RU': ['26', '52', '106', '242', '484', '996'],
+                '11be_RU': ['26', '52', '106', '242', '484', '996'],
+                '11be_MRU': ['484_242'],
+                '11be_Punc': ['Punc_20'],
+            },
+            '160MHz': {
+                '11ax_RU': ['26', '52', '106', '242', '484', '996', '996x2'],
+                '11be_RU': ['26', '52', '106', '242', '484', '996', '996x2'],
+                '11be_MRU': ['996_484'],
+                '11be_Punc': ['Punc_20', 'Punc_40'],
+            },
+            '320MHz': {
+                '11be_RU': ['26', '52', '106', '242', '484', '996', '996x2'],
+                '11be_MRU': ['2x996_484', '3x996', '3x996_484'],
+                '11be_Punc': ['Punc_40', 'Punc_80', 'Punc_120'],
+            },
+        }
+
+        ru_size_options = ru_size_options_dict.get(selected_bw, {}).get(selected_mode, [])
+        if not ru_size_options:
+            ru_size_options = ['-']
+        menu = self.ru_size_dropdown['menu']
+        menu.delete(0, 'end')
+        for option in ru_size_options:
+            menu.add_command(label=option, command=lambda value=option: self.ru_size_var.set(value))
+        self.ru_size_var.set(ru_size_options[0])
+
+    def update_ru_index_options(self, *args):
+        selected_mode = self.mode_var.get()
+        selected_bw = self.bw_var.get()
+        selected_ru_size = self.ru_size_var.get()
+
+        ru_index_options_dict = {
+            '20MHz': {
+                '11ax_RU': {
+                    '26': ['L', 'M', 'H'],
+                    '52': ['L', 'M', 'H'],
+                    '106': ['L', 'H'],
+                    '242': ['FULL'],
+                },
+                '11be_RU': {
+                    '26': ['L', 'M', 'H'],
+                    '52': ['L', 'M', 'H'],
+                    '106': ['L', 'H'],
+                    '242': ['FULL'],
+                },
+                '11be_MRU': {
+                    '52_26': ['L', 'M', 'H'],
+                    '106_26': ['L', 'H'],
+                },
+            },
+            '40MHz': {
+                '11ax_RU': {
+                    '26': ['L', 'M', 'H'],
+                    '52': ['L', 'M', 'H'],
+                    '106': ['L', 'M', 'H'],
+                    '242': ['L', 'H'],
+                    '484': ['FULL'],
+                },
+                '11be_RU': {
+                    '26': ['L', 'M', 'H'],
+                    '52': ['L', 'M', 'H'],
+                    '106': ['L', 'M', 'H'],
+                    '242': ['L', 'H'],
+                    '484': ['FULL'],
+                },
+                '11be_MRU': {
+                    '52_26': ['L', 'M', 'H'],
+                    '106_26': ['L', 'M', 'H'],
+                },
+            },
+            '80MHz': {
+                '11ax_RU': {
+                    '26': ['L', 'M', 'H'],
+                    '52': ['L', 'M', 'H'],
+                    '106': ['L', 'M', 'H'],
+                    '242': ['L', 'M', 'H'],
+                    '484': ['L', 'H'],
+                    '996': ['FULL'],
+                },
+                '11be_RU': {
+                    '26': ['L', 'M', 'H'],
+                    '52': ['L', 'M', 'H'],
+                    '106': ['L', 'M', 'H'],
+                    '242': ['L', 'M', 'H'],
+                    '484': ['L', 'H'],
+                    '996': ['FULL'],
+                },
+                '11be_MRU': {
+                    '484_242': ['1', '2', '3', '4'],
+                },
+                '11be_Punc': {
+                    'Punc_20': ['1', '2', '3', '4'],
+                },
+            },
+            '160MHz': {
+                '11ax_RU': {
+                    '26': ['L', 'M', 'H'],
+                    '52': ['L', 'M', 'H'],
+                    '106': ['L', 'M', 'H'],
+                    '242': ['L', 'M', 'H'],
+                    '484': ['L', 'H'],
+                    '996': ['FULL'],
+                    '996x2': ['FULL'],
+                },
+                '11be_RU': {
+                    '26': ['L', 'M', 'H'],
+                    '52': ['L', 'M', 'H'],
+                    '106': ['L', 'M', 'H'],
+                    '242': ['L', 'M', 'H'],
+                    '484': ['L', 'H'],
+                    '996': ['FULL'],
+                    '996x2': ['FULL'],
+                },
+                '11be_MRU': {
+                    '996_484': ['1', '2', '3', '4'],
+                },
+                '11be_Punc': {
+                    'Punc_20': ['1', '2', '3', '4', '5', '6', '7', '8'],
+                    'Punc_40': ['1', '2', '3', '4'],
+                },
+            },
+            '320MHz': {
+                '11be_RU': {
+                    '26': ['L', 'M', 'H'],
+                    '52': ['L', 'M', 'H'],
+                    '106': ['L', 'M', 'H'],
+                    '242': ['L', 'M', 'H'],
+                    '484': ['L', 'M', 'H'],
+                    '996': ['L', 'H'],
+                    '996x2': ['FULL'],
+                },
+                '11be_MRU': {
+                    '2x996_484': ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'],
+                    '3x996': ['1', '2', '3', '4'],
+                    '3x996_484': ['1', '2', '3', '4', '5', '6', '7', '8'],
+                },
+                '11be_Punc': {
+                    'Punc_40': ['1', '2', '3', '4', '5', '6', '7', '8'],
+                    'Punc_80': ['1', '2', '3', '4'],
+                    'Punc_120': ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'],
+                },
+            },
+        }
+
+        ru_index_options = ru_index_options_dict.get(selected_bw, {}).get(selected_mode, {}).get(selected_ru_size, [])
+        if not ru_index_options:
+            ru_index_options = ['-']
+        menu = self.ru_index_dropdown['menu']
+        menu.delete(0, 'end')
+        for option in ru_index_options:
+            menu.add_command(label=option, command=lambda value=option: self.ru_index_var.set(value))
+        self.ru_index_var.set(ru_index_options[0])
+
+    def reboot_dut(self):
+        threading.Thread(target=self.execute_reboot_dut_command).start()
+
+    def execute_reboot_dut_command(self):
+        command = 'adb wait-for-device devices && adb reboot && adb wait-for-device'
+        try:
+            process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            for line in iter(process.stdout.readline, b''):
+                print(line.decode('utf-8'), end='')
+            process.stdout.close()
+            process.wait()
+            self.show_message('Success', 'Reboot DUT successfully!')
+        except subprocess.CalledProcessError as e:
+            self.show_message('Error', f'Failed to Reboot DUT:\n{e}')
+
+    def stop_tx(self):
+        threading.Thread(target=self.execute_stop_tx).start()
+
+    def execute_stop_tx(self):
+        selected_project = self.project_var.get()
+        selected_band = self.band_var.get()
+        if selected_project == 'Smart_Glasses':
+            command = 'adb shell myftm -J -I 0 -t 0'
+        elif selected_project == 'VR':
+            if selected_band == '2.4GHz':
+                command = 'adb shell myftm -J -I 1 -t 0'
+            else:
+                command = 'adb shell myftm -J -I 0 -t 0'
+        process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for line in iter(process.stdout.readline, b''):
+            print(line.decode('utf-8'), end='')
+        process.stdout.close()
+        process.wait()
+
+    def initialize_wlan(self):
+        threading.Thread(target=self.execute_initialize_wlan_command).start()
+
+    def execute_initialize_wlan_command(self):
+        selected_project = self.project_var.get()
+        if selected_project == 'Smart_Glasses':
+            command_1 = 'adb wait-for-device devices && adb root && adb wait-for-device'
+            command_2 = 'adb shell "svc bluetooth disable" && adb shell stop && adb shell "echo 5 > /sys/module/wlan/parameters/con_mode" && adb shell "ifconfig wlan0 up"'
+            try:
+                process_1 = subprocess.Popen(command_1, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                for line in iter(process_1.stdout.readline, b''):
+                    print(line.decode('utf-8'), end='')
+                process_1.stdout.close()
+                process_1.wait()
+            except subprocess.CalledProcessError as e:
+                print('Error occurred while executing command 1:', e)
+
+            try:
+                process_2 = subprocess.Popen(command_2, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                for line in iter(process_2.stdout.readline, b''):
+                    print(line.decode('utf-8'), end='')
+                process_2.stdout.close()
+                process_2.wait()
+                return None
+            except subprocess.CalledProcessError as e:
+                print('Error occurred while executing command 2:', e)
+                return None
+        elif selected_project == 'VR':
+            command_1 = 'adb wait-for-device devices && adb root && adb wait-for-device'
+            command_2 = 'adb shell "svc bluetooth disable" && adb shell stop && adb shell "echo 5 > /sys/module/wlan/parameters/con_mode" && adb shell "ifconfig wlan0 up" && adb shell myftm -J -B dbs'
+            try:
+                process_1 = subprocess.Popen(command_1, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                for line in iter(process_1.stdout.readline, b''):
+                    print(line.decode('utf-8'), end='')
+                process_1.stdout.close()
+                process_1.wait()
+            except subprocess.CalledProcessError as e:
+                print('Error occurred while executing command 1:', e)
+
+            try:
+                process_2 = subprocess.Popen(command_2, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                for line in iter(process_2.stdout.readline, b''):
+                    print(line.decode('utf-8'), end='')
+                process_2.stdout.close()
+                process_2.wait()
+                return None
+            except subprocess.CalledProcessError as e:
+                print('Error occurred while executing command 2:', e)
+                return None
+
+    def start_tx(self):
+        selected_project = self.project_var.get()
+        selected_band = self.band_var.get()
+        selected_mode = self.mode_var.get()
+        selected_data_rate = self.data_rate_var.get()
+        selected_bw = self.bw_var.get()
+        selected_tx_chain = self.tx_chain_var.get()
+        selected_ru_size = self.ru_size_var.get()
+        selected_ru_index = self.ru_index_var.get()
+        selected_tx_frequency = self.tx_frequency_var.get()
+        selected_ps = self.ps_entry.get()
+        current_directory = os.path.dirname(__file__)
+        excel_file_path = os.path.join(current_directory, 'HN_FTM_Commands.xlsx')
+        df = pd.read_excel(excel_file_path, sheet_name='Tx_Commands')
+        df['Mode'] = df['Mode'].astype(str)
+        df['BW'] = df['BW'].astype(str)
+        df['ru_size'] = df['ru_size'].astype(str)
+        df['ru_index'] = df['ru_index'].astype(str)
+        df['data_rate'] = df['data_rate'].astype(str)
+        df['rate_index'] = df['rate_index'].astype(str)
+        filtered_df_1 = df[(df['Mode'] == selected_mode) & (df['BW'] == selected_bw) & (df['ru_size'] == selected_ru_size) & (df['ru_index'] == selected_ru_index)]
+        filtered_df_2 = df[df['data_rate'] == selected_data_rate]
+
+        try:
+            mode_index = filtered_df_1.iloc[0]['mode_index']
+            ratebw_index = filtered_df_1.iloc[0]['ratebw_index']
+            ru_tone_plan = filtered_df_1.iloc[0]['ru_tone_plan']
+        except IndexError:
+            print('Error: No matching rows found.')
+            return None
+
+        try:
+            rate_index = int(float(filtered_df_2.iloc[0]['rate_index']))
+        except IndexError:
+            print('Error: No matching rows found.')
+            return None
+
+        tx_command = None
+        TX_CHAIN_INDEX_MAP = {'Tx0': '1', 'Tx1': '2', 'Tx0+1': '3'}
+        tx_chain_index = TX_CHAIN_INDEX_MAP.get(selected_tx_chain, '')
+        myftm_cmd = 'adb shell myftm -J'
+        if selected_band == '2.4GHz':
+            band_index = '1'
+            band_address = '-X 00:03:7F:44:55:98 -Y 00:03:7F:44:55:97 -N a0:ab:51:56:b5:0c'
+        elif selected_band in ('5GHz', '6GHz'):
+            band_index = '0'
+            band_address = '-X 00:03:7F:44:55:69 -Y 00:03:7F:44:55:68 -N 00:03:7F:44:55:70'
+        if selected_project == 'Smart_Glasses':
+            if selected_data_rate != 'CW':
+                if selected_mode in ('11b', '11a', '11g', '11n', '11ac', '11ax_SU', '11be_SU'):
+                    tx_command = f'adb shell myftm -J -I 0 -M {mode_index} --gI 52 --nss 1 --rateBw {ratebw_index} -r {rate_index} -f {selected_tx_frequency} -c 0 -p {selected_ps} --dutycl 99 --dpdflag -a {tx_chain_index} -t 3'
+                elif selected_mode in ('11ax_RU', '11be_RU', '11be_MRU'):
+                    os.system(f'{myftm_cmd} {ru_tone_plan}')
+                    tx_command = f'adb shell myftm -J -I 0 -M {mode_index} --gI 52 --nss 1 --rateBw {ratebw_index} -r {rate_index} -f {selected_tx_frequency} -k 1 -c 0 -p {selected_ps} --dutycl 99 --dpdflag -a {tx_chain_index}  --dcm 0 --ppdutype 1 --linkdir 0 --fecpad 255 --ldpc 255 -t 3'
+                elif selected_mode == '11be_Punc':
+                    tx_command = f'adb shell myftm -J -I 0 -M {mode_index} --gI 52 --nss 1 --rateBw {ratebw_index} -r {rate_index} -f {selected_tx_frequency} -k 1 -c 0 -p {selected_ps} --dutycl 99 --dpdflag -a {tx_chain_index}  --dcm 0 --ppdutype 1 --linkdir 0 --fecpad 255 --ldpc 255 --puncBw {ru_tone_plan} -t 3'
+            elif selected_data_rate == 'CW':
+                if selected_mode in ('11b', '11a', '11g', '11n', '11ac', '11ax_SU', '11be_SU'):
+                    tx_command = f'adb shell myftm -J -I 0 -M {mode_index} --gI 52 --nss 1 --rateBw {ratebw_index} -r {rate_index} -f {selected_tx_frequency} -c 0 -p {selected_ps} -a {tx_chain_index} -t 7'
+                elif selected_mode in ('11ax_RU', '11be_RU', '11be_MRU'):
+                    os.system(f'{myftm_cmd} {ru_tone_plan}')
+                    tx_command = f'adb shell myftm -J -I 0 -M {mode_index} --gI 52 --nss 1 --rateBw {ratebw_index} -r {rate_index} -f {selected_tx_frequency} -k 1 -c 0 -p {selected_ps} -a {tx_chain_index}  --dcm 0 --ppdutype 1 --linkdir 0 --fecpad 255 --ldpc 255 -t 7'
+                elif selected_mode == '11be_Punc':
+                    tx_command = f'adb shell myftm -J -I 0 -M {mode_index} --gI 52 --nss 1 --rateBw {ratebw_index} -r {rate_index} -f {selected_tx_frequency} -k 1 -c 0 -p {selected_ps} -a {tx_chain_index}  --dcm 0 --ppdutype 1 --linkdir 0 --fecpad 255 --ldpc 255 --puncBw {ru_tone_plan} -t 7'
+        elif selected_project == 'VR':
+            if selected_mode in ('11b', '11g', '11n', '11ac', '11a', '11ax_SU', '11be_SU'):
+                tx_command = f'adb shell myftm -J -I {band_index} -M {mode_index} --gI 52 --nss 1 --rateBw {ratebw_index} -r {rate_index} -f {selected_tx_frequency} -c 0 -p {selected_ps} --dutycl 99 --dpdflag -a {tx_chain_index} {band_address} -t 3'
+            elif selected_mode in ('11ax_RU', '11be_RU', '11be_MRU'):
+                os.system(f'{myftm_cmd} -I {band_index} {ru_tone_plan}')
+                tx_command = f'adb shell myftm -J -I {band_index} -M {mode_index} --gI 52 --nss 1 --rateBw {ratebw_index} -r {rate_index} -f {selected_tx_frequency} -k 1 -c 0 -p {selected_ps} --dutycl 99 --dpdflag -a {tx_chain_index} --dcm 0 --ppdutype 1 --linkdir 0 --fecpad 255 --ldpc 255 {band_address} -t 3'
+            elif selected_mode == '11be_Punc':
+                tx_command = f'adb shell myftm -J -I {band_index} -M {mode_index} --gI 52 --nss 1 --rateBw {ratebw_index} -r {rate_index} -f {selected_tx_frequency} -k 1 -c 0 -p {selected_ps} --dutycl 99 --dpdflag -a {tx_chain_index} --dcm 0 --ppdutype 1 --linkdir 0 --fecpad 255 --ldpc 255 --puncBw {ru_tone_plan} {band_address} -t 3'
+            else:
+                tx_command = ''
+        process = subprocess.Popen(tx_command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for line in iter(process.stdout.readline, b''):
+            print(line.decode('utf-8'), end='')
+        process.stdout.close()
+        process.wait()
+        print(selected_mode, selected_bw, selected_ru_size, selected_ru_index, selected_tx_frequency, 'PS:', selected_ps)
+        print('Tx Command:', tx_command)
+
+    def stop_bt_tx(self):
+        threading.Thread(target=self.execute_stop_bt_tx).start()
+
+    def execute_stop_bt_tx(self):
+        command = 'adb shell btconfig rawcmd 0x03, 0x03, 0x00'
+        process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for line in iter(process.stdout.readline, b''):
+            print(line.decode('utf-8'), end='')
+        process.stdout.close()
+        process.wait()
+
+    def initialize_bt(self):
+        threading.Thread(target=self.execute_initialize_bt_command).start()
+
+    def execute_initialize_bt_command(self):
+        command_1 = 'adb wait-for-device root && adb wait-for-device'
+        command_2 = ['svc bluetooth disable', 'wdsdaemon -su &', 'exit']
+        print('Start wdsdaemon')
+        os.system(command_1)
+        time.sleep(2)
+        self.console = subprocess.Popen(['adb', 'shell'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
+        try:
+            _, _ = self.console.communicate(('\n'.join(command_2) + '\n').encode('utf-8'), timeout=3)
+            return None
+        except subprocess.TimeoutExpired:
+            return None
+
+    def start_bt_tx(self):
+        selected_bt_packet_type = self.bt_packet_type_var.get()
+        selected_bt_tx_type = self.bt_tx_type_var.get()
+        selected_bt_freq = int(self.bt_freq_entry.get())
+        selected_bt_pl = int(self.bt_pl_entry.get())
+        hopping_index = '0x01' if selected_bt_tx_type == 'Hopping' else '0x00'
+
+        packet_type_map = {
+            'DH1': ('0x04', '0x1B, 0x00'),
+            'DH3': ('0x0B', '0xB7, 0x00'),
+            'DH5': ('0x0F', '0x53, 0x01'),
+            '2DH1': ('0x24', '0x36, 0x00'),
+            '2DH3': ('0x2A', '0x6F, 0x01'),
+            '2DH5': ('0x2E', '0xA7, 0x02'),
+            '3DH1': ('0x28', '0x53, 0x00'),
+            '3DH3': ('0x2B', '0x28, 0x02'),
+            '3DH5': ('0x2F', '0xFD, 0x03'),
+        }
+        packet_type_index, packet_type_length = packet_type_map.get(selected_bt_packet_type, ('', ''))
+        tx_type_index = '0x06' if selected_bt_tx_type == 'Rx_Burst' else '0x04'
+        channel_num = (selected_bt_freq - 2402) // 2 if selected_bt_packet_type in ('LE1M', 'LE2M') else selected_bt_freq - 2402
+        bt_freq_map = {i: f'0x{i:02X}' for i in range(79)}
+        bt_freq_index = bt_freq_map.get(channel_num, '')
+        bt_power_map = {i: f'0x{i:02X}' for i in range(12)}
+        power_index = bt_power_map.get(selected_bt_pl, '')
+
+        if selected_bt_packet_type == 'LE1M' and selected_bt_tx_type == 'Tx_Burst':
+            tx_command = f'adb shell btconfig rawcmd 0x08, 0x1E, {bt_freq_index}, 0x25, 0x00'
+        elif selected_bt_packet_type == 'LE2M' and selected_bt_tx_type == 'Tx_Burst':
+            tx_command = f'adb shell btconfig rawcmd 0x08, 0x34, {bt_freq_index}, 0x25, 0x00, 0x02'
+        elif selected_bt_packet_type == 'LE1M' and selected_bt_tx_type in ('Rx_Burst', 'Hopping'):
+            tx_command = f'adb shell btconfig rawcmd 0x08, 0x1D, {bt_freq_index}'
+        elif selected_bt_packet_type == 'LE2M' and selected_bt_tx_type in ('Rx_Burst', 'Hopping'):
+            tx_command = f'adb shell btconfig rawcmd 0x08, 0x33, {bt_freq_index}, 0x02'
+        elif selected_bt_packet_type in ('DH1', 'DH3', 'DH5', '2DH1', '2DH3', '2DH5', '3DH1', '3DH3', '3DH5'):
+            if selected_bt_tx_type in ('Tx_Burst', 'Hopping', 'Rx_Burst'):
+                tx_command = f'adb shell btconfig rawcmd 0x3F, 0x04, {tx_type_index}, {bt_freq_index}, {bt_freq_index}, {bt_freq_index}, {bt_freq_index}, {bt_freq_index}, 0x04, {packet_type_index}, 0x00, {power_index}, 0x01, 0xbd, 0x35, 0x9c, 0xbd, 0x35, 0x9c, {hopping_index}, {packet_type_length}, 0x00'
+        process = subprocess.Popen(tx_command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for line in iter(process.stdout.readline, b''):
+            print(line.decode('utf-8'), end='')
+        process.stdout.close()
+        process.wait()
+
+    def show_message(self, title, message):
+        tkinter.messagebox.showinfo(title, message)
+
+
+class TextRedirector:
+
+    def __init__(self, widget, tag='stdout'):
+        self.widget = widget
+        self.tag = tag
+
+    def write(self, str):
+        self.widget.configure(state='normal')
+        self.widget.insert('end', str, (self.tag,))
+        self.widget.configure(state='disabled')
+        self.widget.see('end')
+
+    def flush(self):
+        pass
+
+
+root = tk.Tk()
+gui = WiFiConfigGUI(root)
+root.mainloop()
