@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ad9371 main() 函数调用流程图</title>
+<style>
+  body { margin: 0; padding: 24px 28px 60px; background: #f1f5f9; color: #0f172a;
+         font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: #475569; font-size: 13px; margin-bottom: 18px; line-height: 1.7; }
+  .sub code { background: #e2e8f0; padding: 1px 5px; border-radius: 4px; }
+  .warn { background: #fff7ed; border: 1px solid #fdba74; color: #7c2d12;
+           border-radius: 8px; padding: 8px 12px; font-size: 13px; margin: 10px 0 18px; }
+  .stages { display: flex; align-items: stretch; gap: 8px; margin-bottom: 24px; flex-wrap: nowrap; }
+  .card { flex: 1 1 0; min-width: 220px; border-radius: 10px; padding: 10px 14px;
+           border: 2px solid; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+  .card .num { font-size: 18px; font-weight: 700; float: left; margin-right: 6px; }
+  .card .ttl { font-size: 14px; font-weight: 700; margin-bottom: 6px; }
+  .card .fn { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px;
+               color: #0f172a; background: rgba(15,23,42,.05); border-radius: 6px;
+               padding: 6px 8px; margin: 6px 0; line-height: 1.5; }
+  .card .desc { font-size: 12px; color: #334155; line-height: 1.65; }
+  .c1 { border-color: #2563eb; } .c1 .num, .c1 .ttl { color: #1d4ed8; }
+  .c2 { border-color: #0d9488; } .c2 .num, .c2 .ttl { color: #0f766e; }
+  .c3 { border-color: #d97706; } .c3 .num, .c3 .ttl { color: #b45309; }
+  .c4 { border-color: #7c3aed; } .c4 .num, .c4 .ttl { color: #6d28d9; }
+  .arrow { align-self: center; font-size: 26px; color: #64748b; font-weight: 300; }
+  h2 { font-size: 17px; margin: 28px 0 8px; }
+  .scroll { overflow: auto; background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; }
+  .legend { font-size: 12.5px; color: #475569; margin: 6px 0 0; line-height: 1.7; }
+  .kv { display: grid; grid-template-columns: 130px 1fr; gap: 4px 12px; font-size: 13px;
+         background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 12px 16px; }
+  .kv .k { color: #64748b; }
+  .kv .v { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<h1>ad9371 &nbsp;main() 函数调用流程图</h1>
+<div class="sub">
+  源文件：<code>projects/ad9371/src/app/headless.c:55</code>（本工程没有 <code>main.c</code>，入口即 headless.c 的 main()）<br>
+  配套阅读版：<code>analysis/main.c</code> &nbsp;·&nbsp; Mermaid 版：<code>analysis/main_call_flow.md</code>（VS Code 预览可渲染）
+</div>
+<div class="warn">说明：需求中的 “AD9009” 在本工程 / 整个 no-OS 仓库中均无此器件；本板卡的射频芯片是 <b>AD9371</b>（ADI 代号 Mykonos）。下图阶段 ③ 即 AD9371 的初始化。</div>
+
+<h2>四阶段总览</h2>
+
+<div class="stages">
+  <div class="card c1"><div class="num">①</div><div class="ttl">SPI / GPIO 平台初始化</div>
+    <div class="fn">platform_init()</div>
+    <div class="desc">3 个 GPIO（两片 RESETB + SYSREF_REQ）<br>no_os_spi_init()：Mode 0 / 2 MHz<br>后续寄存器访问经 CMB_SPI* → no_os_spi_write_and_read()</div></div>
+  <div class="arrow">→</div>
+  <div class="card c2"><div class="num">②</div><div class="ttl">AD9528 时钟芯片</div>
+    <div class="fn">AD9528_resetDevice()<br>AD9528_initDeviceDataStruct()<br>AD9528_initialize()</div>
+    <div class="desc">PLL1/PLL2 与 14 路输出 → 122.88 MHz<br>再初始化 FPGA clkgen ×3、JESD204 IP ×3、adxcvr ×3</div></div>
+  <div class="arrow">→</div>
+  <div class="card c3"><div class="num">③</div><div class="ttl">AD9371（Mykonos）射频芯片</div>
+    <div class="fn">MYKONOS_resetDevice()<br>MYKONOS_initialize()<br>MCS → initArm → loadArm<br>RF PLL → 校准</div>
+    <div class="desc">initArm() 内完成 FIR/增益表/Serializer/<br>Framer/ObsRxFramer/Deserializer/Deframer 配置</div></div>
+  <div class="arrow">→</div>
+  <div class="card c4"><div class="num">④</div><div class="ttl">JESD204B 链路启动</div>
+    <div class="fn">SYSREF ×3 脉冲<br>lane clk enable<br>状态检查 → radioOn</div>
+    <div class="desc">ReadRxFramerStatus=0x3E<br>ReadOrxFramerStatus=0x3E<br>ReadDeframerStatus=0x28 → Done</div></div>
+</div>
+
+
+<div class="kv">
+  <div class="k">SPI 公共通道</div><div class="v">CMB_SPIWriteByte / CMB_SPIReadByte / CMB_SPIWriteField → no_os_spi_write_and_read(spi_ad_desc, buf, 3)</div>
+  <div class="k">片选切换</div><div class="v">spi_ad_desc-&gt;chip_select = spiSettings-&gt;chipSelectIndex - 1;（AD9528 与 AD9371 共用一条 SPI）</div>
+  <div class="k">硬复位</div><div class="v">AD9528_resetDevice / MYKONOS_resetDevice → CMB_hardReset(cs) → GPIO RESETB: 1 → 0 → 1（各 1 ms）</div>
+  <div class="k">JESD204B 参数</div><div class="v">在阶段 ③ 的 MYKONOS_initArm() → MYKONOS_initSubRegisterTables() 中写入（setupSerializers / setupJesd204bFramer / setupJesd204bObsRxFramer / setupDeserializers / setupJesd204bDeframer）</div>
+  <div class="k">JESD204B 启动</div><div class="v">阶段 ④：enableSysrefToRxFramer/ObsRxFramer/Deframer + adxcvr_clk_enable + lane_clk_enable + AD9528_requestSysref（1 + 2 个脉冲，驱动 CGS/ILAS）→ 读 Framer/Deframer 状态</div>
+  <div class="k">失败回退</div><div class="v">goto error_N → 逆序 remove：rx_os_xcvr → tx_xcvr → rx_xcvr → rx_os_jesd → tx_jesd → rx_jesd → clkgen ×3 → platform_remove() → return -1</div>
+</div>
+
+<h2>完整函数调用树（含子调用与源码行号）</h2>
+<div class="legend">从 main() 出发，按执行顺序自上而下展开；每一列向右表示更深一层的内部调用。行号对应 <code>src/app/headless.c</code>。</div>
+<div class="scroll">
+<svg xmlns="http://www.w3.org/2000/svg" width="2168" height="4106" viewBox="0 0 2168 4106" font-family="'Segoe UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif">
+<rect x="0" y="0" width="2168" height="4106" fill="#ffffff"/>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker></defs>
+<text x="40" y="32" font-size="20" font-weight="700" fill="#0f172a">ad9371 main() 函数调用流程图 — 从 SPI 到 JESD204B 链路</text>
+<text x="40" y="54" font-size="13" fill="#475569">源文件：projects/ad9371/src/app/headless.c:55（本工程无 main.c；射频芯片为 AD9371/Mykonos，非 AD9009）  ·  阅读顺序：从上到下、从左到右</text>
+<rect x="40" y="62" width="14" height="14" rx="3" fill="#1d4ed8" stroke="#1d4ed8"/>
+<text x="60" y="73" font-size="12.5" fill="#334155">① SPI/GPIO</text>
+<rect x="182" y="62" width="14" height="14" rx="3" fill="#0f766e" stroke="#0f766e"/>
+<text x="202" y="73" font-size="12.5" fill="#334155">② AD9528 时钟</text>
+<rect x="334" y="62" width="14" height="14" rx="3" fill="#b45309" stroke="#b45309"/>
+<text x="354" y="73" font-size="12.5" fill="#334155">③ AD9371 射频</text>
+<rect x="486" y="62" width="14" height="14" rx="3" fill="#6d28d9" stroke="#6d28d9"/>
+<text x="506" y="73" font-size="12.5" fill="#334155">④ JESD204B 链路</text>
+<rect x="658" y="62" width="14" height="14" rx="3" fill="#111827" stroke="#111827"/>
+<text x="678" y="73" font-size="12.5" fill="#334155">main/结束</text>
+<rect x="770" y="62" width="14" height="14" rx="3" fill="#f3f4f6" stroke="#9ca3af"/>
+<text x="790" y="73" font-size="12.5" fill="#334155">可选/说明</text>
+<path d="M400.0,122.0 C436.0,122.0 436.0,122.0 472.0,122.0" fill="none" stroke="#d1d5db" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M400.0,122.0 C436.0,122.0 436.0,186.0 472.0,186.0" fill="none" stroke="#cbd5e1" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,186.0 C868.0,186.0 868.0,194.5 904.0,194.5" fill="none" stroke="#93c5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,186.0 C868.0,186.0 868.0,275.5 904.0,275.5" fill="none" stroke="#93c5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,275.5 C1300.0,275.5 1300.0,284.0 1336.0,284.0" fill="none" stroke="#bfdbfe" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M400.0,122.0 C436.0,122.0 436.0,373.5 472.0,373.5" fill="none" stroke="#cbd5e1" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,373.5 C868.0,373.5 868.0,356.5 904.0,356.5" fill="none" stroke="#5eead4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,356.5 C1300.0,356.5 1300.0,365.0 1336.0,365.0" fill="none" stroke="#99f6e4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,373.5 C868.0,373.5 868.0,437.5 904.0,437.5" fill="none" stroke="#5eead4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,373.5 C868.0,373.5 868.0,501.5 904.0,501.5" fill="none" stroke="#5eead4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,501.5 C1300.0,501.5 1300.0,510.0 1336.0,510.0" fill="none" stroke="#99f6e4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,501.5 C1300.0,501.5 1300.0,582.5 1336.0,582.5" fill="none" stroke="#99f6e4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,501.5 C1300.0,501.5 1300.0,663.5 1336.0,663.5" fill="none" stroke="#99f6e4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,373.5 C868.0,373.5 868.0,744.5 904.0,744.5" fill="none" stroke="#5eead4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,744.5 C1300.0,744.5 1300.0,736.0 1336.0,736.0" fill="none" stroke="#d1d5db" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,373.5 C868.0,373.5 868.0,834.0 904.0,834.0" fill="none" stroke="#5eead4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,373.5 C868.0,373.5 868.0,923.5 904.0,923.5" fill="none" stroke="#5eead4" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M400.0,122.0 C436.0,122.0 436.0,996.0 472.0,996.0" fill="none" stroke="#cbd5e1" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,987.5 904.0,987.5" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,987.5 C1300.0,987.5 1300.0,996.0 1336.0,996.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,1051.5 904.0,1051.5" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1051.5 C1300.0,1051.5 1300.0,1060.0 1336.0,1060.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1051.5 C1300.0,1051.5 1300.0,1124.0 1336.0,1124.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1051.5 C1300.0,1051.5 1300.0,1188.0 1336.0,1188.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1051.5 C1300.0,1051.5 1300.0,1252.0 1336.0,1252.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1051.5 C1300.0,1051.5 1300.0,1316.0 1336.0,1316.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1051.5 C1300.0,1051.5 1300.0,1397.0 1336.0,1397.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1051.5 C1300.0,1051.5 1300.0,1478.0 1336.0,1478.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,1542.0 904.0,1542.0" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,1597.5 904.0,1597.5" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1597.5 C1300.0,1597.5 1300.0,1597.5 1336.0,1597.5" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1597.5 C1300.0,1597.5 1300.0,1653.0 1336.0,1653.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1696.0,1653.0 C1732.0,1653.0 1732.0,1653.0 1768.0,1653.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1597.5 C1300.0,1597.5 1300.0,1717.0 1336.0,1717.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,1772.5 904.0,1772.5" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1772.5 C1300.0,1772.5 1300.0,1772.5 1336.0,1772.5" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1696.0,1772.5 C1732.0,1772.5 1732.0,1781.0 1768.0,1781.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1696.0,1772.5 C1732.0,1772.5 1732.0,1845.0 1768.0,1845.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1696.0,1772.5 C1732.0,1772.5 1732.0,1909.0 1768.0,1909.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1696.0,1772.5 C1732.0,1772.5 1732.0,1990.0 1768.0,1990.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1696.0,1772.5 C1732.0,1772.5 1732.0,2071.0 1768.0,2071.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,1772.5 C1300.0,1772.5 1300.0,2135.0 1336.0,2135.0" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,2199.0 904.0,2199.0" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,2199.0 C1300.0,2199.0 1300.0,2224.5 1336.0,2224.5" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,2305.5 904.0,2305.5" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,2369.5 904.0,2369.5" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,2442.0 904.0,2442.0" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,2514.5 904.0,2514.5" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,2604.0 904.0,2604.0" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,2676.5 904.0,2676.5" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,2676.5 C1300.0,2676.5 1300.0,2676.5 1336.0,2676.5" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,2723.5 904.0,2723.5" fill="none" stroke="#fcd34d" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,2723.5 C1300.0,2723.5 1300.0,2740.5 1336.0,2740.5" fill="none" stroke="#fde68a" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,996.0 C868.0,996.0 868.0,2813.0 904.0,2813.0" fill="none" stroke="#d1d5db" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M400.0,122.0 C436.0,122.0 436.0,2877.0 472.0,2877.0" fill="none" stroke="#cbd5e1" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,2902.5 904.0,2902.5" fill="none" stroke="#c4b5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3009.0 904.0,3009.0" fill="none" stroke="#c4b5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3098.5 904.0,3098.5" fill="none" stroke="#c4b5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3196.5 904.0,3196.5" fill="none" stroke="#c4b5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3294.5 904.0,3294.5" fill="none" stroke="#c4b5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3384.0 904.0,3384.0" fill="none" stroke="#c4b5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3490.5 904.0,3490.5" fill="none" stroke="#c4b5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M1264.0,3490.5 C1300.0,3490.5 1300.0,3473.5 1336.0,3473.5" fill="none" stroke="#ddd6fe" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3622.5 904.0,3622.5" fill="none" stroke="#c4b5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3754.5 904.0,3754.5" fill="none" stroke="#c4b5fd" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3852.5 904.0,3852.5" fill="none" stroke="#d1d5db" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M832.0,2877.0 C868.0,2877.0 868.0,3933.5 904.0,3933.5" fill="none" stroke="#d1d5db" stroke-width="1.6" marker-end="url(#arr)"/>
+<path d="M400.0,122.0 C436.0,122.0 436.0,4023.0 472.0,4023.0" fill="none" stroke="#9ca3af" stroke-width="1.6" marker-end="url(#arr)"/>
+<rect x="40.0" y="96.0" width="360" height="52.0" rx="8" fill="#111827" stroke="#111827" stroke-width="2"/>
+<text x="52.0" y="118.0" font-size="13.2" fill="#ffffff" font-weight="600"><tspan x="52.0" dy="0">main()</tspan><tspan x="52.0" dy="17">headless.c:55</tspan></text>
+<rect x="472.0" y="96.0" width="360" height="52.0" rx="8" fill="#f3f4f6" stroke="#9ca3af" stroke-width="1.4" stroke-dasharray="5 4"/>
+<text x="484.0" y="118.0" font-size="13" fill="#4b5563"><tspan x="484.0" dy="0">Xil_ICacheEnable() / Xil_DCacheEnable()</tspan><tspan x="484.0" dy="17">(XILINX_PLATFORM)</tspan></text>
+<rect x="472.0" y="160.0" width="360" height="52.0" rx="8" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="2"/>
+<text x="484.0" y="182.0" font-size="13.2" fill="#ffffff" font-weight="600"><tspan x="484.0" dy="0">① SPI / GPIO 平台初始化</tspan><tspan x="484.0" dy="17">platform_init()  common.c:42</tspan></text>
+<rect x="904.0" y="160.0" width="360" height="69.0" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4"/>
+<text x="916.0" y="182.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">no_os_gpio_get() ×3</tspan><tspan x="916.0" dy="17">AD9371_RESET_B / AD9528_RESET_B /</tspan><tspan x="916.0" dy="17">AD9528_SYSREF_REQ</tspan></text>
+<rect x="904.0" y="241.0" width="360" height="69.0" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4"/>
+<text x="916.0" y="263.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">no_os_spi_init(&amp;spi_ad_desc, &amp;spi_param)</tspan><tspan x="916.0" dy="17">SPI Mode 0 · CS = AD9371_CS · 2 MHz</tspan><tspan x="916.0" dy="17">ops: xil_spi_ops / altera_spi_ops</tspan></text>
+<rect x="1336.0" y="241.0" width="360" height="86.0" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.4"/>
+<text x="1348.0" y="263.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">后续所有寄存器访问的公共通道：</tspan><tspan x="1348.0" dy="17">CMB_SPIWriteByte / CMB_SPIReadByte</tspan><tspan x="1348.0" dy="17">CMB_SPIWriteField / CMB_SPIReadField</tspan><tspan x="1348.0" dy="17">→ no_os_spi_write_and_read(3 字节)</tspan></text>
+<rect x="472.0" y="339.0" width="360" height="69.0" rx="8" fill="#0f766e" stroke="#0f766e" stroke-width="2"/>
+<text x="484.0" y="361.0" font-size="13.2" fill="#ffffff" font-weight="600"><tspan x="484.0" dy="0">② AD9528 时钟芯片</tspan><tspan x="484.0" dy="17">+ FPGA clkgen / JESD204 IP / SERDES</tspan><tspan x="484.0" dy="17">headless.c:296-434</tspan></text>
+<rect x="904.0" y="339.0" width="360" height="35.0" rx="8" fill="#ecfdf5" stroke="#14b8a6" stroke-width="1.4"/>
+<text x="916.0" y="361.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">AD9528_resetDevice()  :296</tspan></text>
+<rect x="1336.0" y="339.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#99f6e4" stroke-width="1.4"/>
+<text x="1348.0" y="361.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">CMB_hardReset(AD9528_CS)</tspan><tspan x="1348.0" dy="17">→ GPIO 翻转 AD9528 RESETB</tspan></text>
+<rect x="904.0" y="403.0" width="360" height="69.0" rx="8" fill="#ecfdf5" stroke="#14b8a6" stroke-width="1.4"/>
+<text x="916.0" y="425.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">AD9528_initDeviceDataStruct()  :303</tspan><tspan x="916.0" dy="17">VCXO 122.88 MHz → 输出 122.88 MHz</tspan><tspan x="916.0" dy="17">(PLL1/PLL2 分频 · SYSREF · 14 路输出)</tspan></text>
+<rect x="904.0" y="484.0" width="360" height="35.0" rx="8" fill="#ecfdf5" stroke="#14b8a6" stroke-width="1.4"/>
+<text x="916.0" y="506.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">AD9528_initialize()  :314</tspan></text>
+<rect x="1336.0" y="484.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#99f6e4" stroke-width="1.4"/>
+<text x="1348.0" y="506.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">AD9528_setSpiSettings()</tspan><tspan x="1348.0" dy="17">4-wire · MSB first · 16-bit 指令</tspan></text>
+<rect x="1336.0" y="548.0" width="360" height="69.0" rx="8" fill="#ffffff" stroke="#99f6e4" stroke-width="1.4"/>
+<text x="1348.0" y="570.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">CMB_SPIWriteByte() ×N</tspan><tspan x="1348.0" dy="17">写 PLL1 / PLL2 / SYSREF / 输出寄存器</tspan><tspan x="1348.0" dy="17">+ CMB_SPIWriteByte(IO_UPDATE, 0x01)</tspan></text>
+<rect x="1336.0" y="629.0" width="360" height="69.0" rx="8" fill="#ffffff" stroke="#99f6e4" stroke-width="1.4"/>
+<text x="1348.0" y="651.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">轮询 STATUS_READBACK0</tspan><tspan x="1348.0" dy="17">(reg508 &amp; 0x27) == 0x27</tspan><tspan x="1348.0" dy="17">→ PLL1+PLL2 锁定 (超时 1000ms)</tspan></text>
+<rect x="904.0" y="710.0" width="360" height="69.0" rx="8" fill="#ecfdf5" stroke="#14b8a6" stroke-width="1.4"/>
+<text x="916.0" y="732.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">axi_clkgen_init() ×3</tspan><tspan x="916.0" dy="17">→ axi_clkgen_set_rate() ×3</tspan><tspan x="916.0" dy="17">rx / tx / rx_os = lane_rate / 40  :371-399</tspan></text>
+<rect x="1336.0" y="710.0" width="360" height="52.0" rx="8" fill="#f3f4f6" stroke="#9ca3af" stroke-width="1.4" stroke-dasharray="5 4"/>
+<text x="1348.0" y="732.0" font-size="13" fill="#4b5563"><tspan x="1348.0" dy="0">ALTERA_PLATFORM 时改为</tspan><tspan x="1348.0" dy="17">altera_a10_fpll_init / set_rate / enable</tspan></text>
+<rect x="904.0" y="791.0" width="360" height="86.0" rx="8" fill="#ecfdf5" stroke="#14b8a6" stroke-width="1.4"/>
+<text x="916.0" y="813.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">JESD204 IP 核参数初始化（链路未启动）</tspan><tspan x="916.0" dy="17">axi_jesd204_rx_init_legacy(rx_jesd)  :405</tspan><tspan x="916.0" dy="17">axi_jesd204_tx_init_legacy(tx_jesd)  :410</tspan><tspan x="916.0" dy="17">axi_jesd204_rx_init_legacy(rx_os_jesd) :415</tspan></text>
+<rect x="904.0" y="889.0" width="360" height="69.0" rx="8" fill="#ecfdf5" stroke="#14b8a6" stroke-width="1.4"/>
+<text x="916.0" y="911.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">adxcvr_init() ×3  :422-434</tspan><tspan x="916.0" dy="17">rx_adxcvr / tx_adxcvr / rx_os_adxcvr</tspan><tspan x="916.0" dy="17">(SERDES 收发器)</tspan></text>
+<rect x="472.0" y="970.0" width="360" height="52.0" rx="8" fill="#b45309" stroke="#b45309" stroke-width="2"/>
+<text x="484.0" y="992.0" font-size="13.2" fill="#ffffff" font-weight="600"><tspan x="484.0" dy="0">③ AD9371（Mykonos）射频芯片初始化</tspan><tspan x="484.0" dy="17">headless.c:443-712</tspan></text>
+<rect x="904.0" y="970.0" width="360" height="35.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="992.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_resetDevice(&amp;mykDevice)  :443</tspan></text>
+<rect x="1336.0" y="970.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="992.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">CMB_hardReset(AD9371_CS)</tspan><tspan x="1348.0" dy="17">→ GPIO 翻转 AD9371 RESETB</tspan></text>
+<rect x="904.0" y="1034.0" width="360" height="35.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="1056.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_initialize(&amp;mykDevice)  :448</tspan></text>
+<rect x="1336.0" y="1034.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1056.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_verifyDeviceDataStructure()</tspan><tspan x="1348.0" dy="17">MYKONOS_verifyProfiles()</tspan></text>
+<rect x="1336.0" y="1098.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1120.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_setSpiSettings()</tspan><tspan x="1348.0" dy="17">3/4-wire · MSB first · 长指令字</tspan></text>
+<rect x="1336.0" y="1162.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1184.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_initDigitalClocks()</tspan><tspan x="1348.0" dy="17">+ 大量时钟/Profile/SYNCB 配置写寄存器</tspan></text>
+<rect x="1336.0" y="1226.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1248.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_waitForEvent(CLKPLLCP)</tspan><tspan x="1348.0" dy="17">MYKONOS_waitForEvent(CLKPLL_LOCK)</tspan></text>
+<rect x="1336.0" y="1290.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1312.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_setTxPfirSyncClk()</tspan><tspan x="1348.0" dy="17">MYKONOS_setRxPfirSyncClk()</tspan></text>
+<rect x="1336.0" y="1354.0" width="360" height="86.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1376.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_setupRxAgc()</tspan><tspan x="1348.0" dy="17">  → setRxGainControlMode(MGC)</tspan><tspan x="1348.0" dy="17">MYKONOS_setupObsRxAgc()</tspan><tspan x="1348.0" dy="17">  → setObsRxGainControlMode(MGC)</tspan></text>
+<rect x="1336.0" y="1452.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1474.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">写 ENSM_CONFIG_7_0 = 0x05</tspan><tspan x="1348.0" dy="17">→ 进入 Alert 状态</tspan></text>
+<rect x="904.0" y="1516.0" width="360" height="52.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="1538.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_checkPllsLockStatus()  :457</tspan><tspan x="916.0" dy="17">读 pllLockStatus (bit0 = CLKPLL)</tspan></text>
+<rect x="904.0" y="1580.0" width="360" height="35.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="1602.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">多片同步 MCS  :467-489</tspan></text>
+<rect x="1336.0" y="1580.0" width="360" height="35.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1602.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_enableMultichipSync(enable=1)</tspan></text>
+<rect x="1336.0" y="1627.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1649.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">AD9528_requestSysref(1) ×4 (每次 mdelay 1ms)</tspan><tspan x="1348.0" dy="17">:475-482  至少 3 个 SYSREF 脉冲</tspan></text>
+<rect x="1768.0" y="1627.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1780.0" y="1649.0" font-size="13" fill="#1e293b"><tspan x="1780.0" dy="0">内部：CMB_SPIWriteField(SYSREF_CTRL4, 1)</tspan><tspan x="1780.0" dy="17">+ CMB_SPIWriteByte(IO_UPDATE, 0x01)</tspan></text>
+<rect x="1336.0" y="1691.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1713.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_enableMultichipSync(enable=0)</tspan><tspan x="1348.0" dy="17">检查 (mcsStatus &amp; 0x0B) == 0x0B</tspan></text>
+<rect x="904.0" y="1755.0" width="360" height="35.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="1777.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_initArm()  :505</tspan></text>
+<rect x="1336.0" y="1755.0" width="360" height="35.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="1777.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_initSubRegisterTables()</tspan></text>
+<rect x="1768.0" y="1755.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1780.0" y="1777.0" font-size="13" fill="#1e293b"><tspan x="1780.0" dy="0">MYKONOS_programFir() ×4</tspan><tspan x="1780.0" dy="17">TX1TX2 / RX1RX2 / OBSRX_B / OBSRX_A</tspan></text>
+<rect x="1768.0" y="1819.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1780.0" y="1841.0" font-size="13" fill="#1e293b"><tspan x="1780.0" dy="0">MYKONOS_programRxGainTable() ×4</tspan><tspan x="1780.0" dy="17">RX / SNRX / ORX / LOOPBACK</tspan></text>
+<rect x="1768.0" y="1883.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1780.0" y="1905.0" font-size="13" fill="#1e293b"><tspan x="1780.0" dy="0">MYKONOS_setupSerializers()</tspan><tspan x="1780.0" dy="17">MYKONOS_setupDeserializers()</tspan></text>
+<rect x="1768.0" y="1947.0" width="360" height="86.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1780.0" y="1969.0" font-size="13" fill="#1e293b"><tspan x="1780.0" dy="0">MYKONOS_setupJesd204bFramer()</tspan><tspan x="1780.0" dy="17">MYKONOS_setupJesd204bObsRxFramer()</tspan><tspan x="1780.0" dy="17">MYKONOS_setupJesd204bDeframer()</tspan><tspan x="1780.0" dy="17">(JESD204B 参数写入芯片)</tspan></text>
+<rect x="1768.0" y="2045.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1780.0" y="2067.0" font-size="13" fill="#1e293b"><tspan x="1780.0" dy="0">setRx1/2ManualGain() · setObsRxManualGain() ×5</tspan><tspan x="1780.0" dy="17">setTx1/2Attenuation()</tspan></text>
+<rect x="1336.0" y="2109.0" width="360" height="52.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="2131.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_writeArmProfile()</tspan><tspan x="1348.0" dy="17">MYKONOS_loadAdcProfiles()</tspan></text>
+<rect x="904.0" y="2173.0" width="360" height="52.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="2195.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_loadArmFromBinary()  :510</tspan><tspan x="916.0" dy="17">firmware_Mykonos_M3_bin</tspan></text>
+<rect x="1336.0" y="2173.0" width="360" height="103.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="2195.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_writeArmMem()</tspan><tspan x="1348.0" dy="17">→ MYKONOS_verifyArmChecksum()</tspan><tspan x="1348.0" dy="17">→ MYKONOS_checkArmState(MYK_ARM_READY)</tspan><tspan x="1348.0" dy="17">→ setArmGpioPins() / setRadioControlPinMode()</tspan><tspan x="1348.0" dy="17">→ setDefaultObsRxPath()</tspan></text>
+<rect x="904.0" y="2288.0" width="360" height="35.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="2310.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_getArmVersion()  :522</tspan></text>
+<rect x="904.0" y="2335.0" width="360" height="69.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="2357.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_setRfPllFrequency() ×3  :530-543</tspan><tspan x="916.0" dy="17">RX_PLL / TX_PLL / SNIFFER_PLL</tspan><tspan x="916.0" dy="17">→ no_os_mdelay(200)  :549</tspan></text>
+<rect x="904.0" y="2416.0" width="360" height="52.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="2438.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_checkPllsLockStatus()  :551</tspan><tspan x="916.0" dy="17">(pllLockStatus &amp; 0x0F) == 0x0F</tspan></text>
+<rect x="904.0" y="2480.0" width="360" height="69.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="2502.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">GPIO 配置  :569-594</tspan><tspan x="916.0" dy="17">setRx1/2GainCtrlPin · setTx1/2AttenCtrlPin</tspan><tspan x="916.0" dy="17">MYKONOS_setupGpio()</tspan></text>
+<rect x="904.0" y="2561.0" width="360" height="86.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="2583.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">手动增益 / 衰减  :602-653</tspan><tspan x="916.0" dy="17">setRx1/2ManualGain(255)</tspan><tspan x="916.0" dy="17">setObsRxManualGain ×5</tspan><tspan x="916.0" dy="17">setTx1/2Attenuation(10000)</tspan></text>
+<rect x="904.0" y="2659.0" width="360" height="35.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="2681.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_runInitCals(initCalMask)  :662</tspan></text>
+<rect x="1336.0" y="2659.0" width="360" height="35.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="2681.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_sendArmCommand(RUNINITCALS_OPCODE)</tspan></text>
+<rect x="904.0" y="2706.0" width="360" height="35.0" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<text x="916.0" y="2728.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">MYKONOS_waitInitCals(60000)  :668</tspan></text>
+<rect x="1336.0" y="2706.0" width="360" height="69.0" rx="8" fill="#ffffff" stroke="#fcd34d" stroke-width="1.4"/>
+<text x="1348.0" y="2728.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_waitArmCmdStatus()</tspan><tspan x="1348.0" dy="17">MYKONOS_getInitCalStatus()</tspan><tspan x="1348.0" dy="17">失败 → MYKONOS_abortInitCals()  :676</tspan></text>
+<rect x="904.0" y="2787.0" width="360" height="52.0" rx="8" fill="#f3f4f6" stroke="#9ca3af" stroke-width="1.4" stroke-dasharray="5 4"/>
+<text x="916.0" y="2809.0" font-size="13" fill="#4b5563"><tspan x="916.0" dy="0">(可选) TX_LO_LEAKAGE_EXTERNAL 校准</tspan><tspan x="916.0" dy="17">:692-708 — 本工程掩码未置位，实际跳过</tspan></text>
+<rect x="472.0" y="2851.0" width="360" height="52.0" rx="8" fill="#6d28d9" stroke="#6d28d9" stroke-width="2"/>
+<text x="484.0" y="2873.0" font-size="13.2" fill="#ffffff" font-weight="600"><tspan x="484.0" dy="0">④ JESD204B 链路启动（link bring-up）</tspan><tspan x="484.0" dy="17">headless.c:719-883</tspan></text>
+<rect x="904.0" y="2851.0" width="360" height="103.0" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+<text x="916.0" y="2873.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">4.1  SYSREF 路由 &amp; 复位  :719-741</tspan><tspan x="916.0" dy="17">enableSysrefToRxFramer(1)</tspan><tspan x="916.0" dy="17">enableSysrefToObsRxFramer(1)</tspan><tspan x="916.0" dy="17">enableSysrefToDeframer(0)</tspan><tspan x="916.0" dy="17">MYKONOS_resetDeframer()</tspan></text>
+<rect x="904.0" y="2966.0" width="360" height="86.0" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+<text x="916.0" y="2988.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">4.2  TX 侧时钟  :747-755</tspan><tspan x="916.0" dy="17">adxcvr_clk_enable(tx_adxcvr)</tspan><tspan x="916.0" dy="17">axi_jesd204_tx_lane_clk_enable(tx_jesd)</tspan><tspan x="916.0" dy="17">enableSysrefToDeframer(1)</tspan></text>
+<rect x="904.0" y="3064.0" width="360" height="69.0" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+<text x="916.0" y="3086.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">4.3  SYSREF #1  :766</tspan><tspan x="916.0" dy="17">AD9528_requestSysref(1) + mdelay(1)</tspan><tspan x="916.0" dy="17">→ Rx/ObsRx Framer 开始发 CGS</tspan></text>
+<rect x="904.0" y="3145.0" width="360" height="103.0" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+<text x="916.0" y="3167.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">4.4  RX 侧时钟  :774-788</tspan><tspan x="916.0" dy="17">adxcvr_clk_enable(rx_adxcvr)</tspan><tspan x="916.0" dy="17">axi_jesd204_rx_lane_clk_enable(rx_jesd)</tspan><tspan x="916.0" dy="17">adxcvr_clk_enable(rx_os_adxcvr)</tspan><tspan x="916.0" dy="17">axi_jesd204_rx_lane_clk_enable(rx_os_jesd)</tspan></text>
+<rect x="904.0" y="3260.0" width="360" height="69.0" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+<text x="916.0" y="3282.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">4.5  SYSREF #2 / #3  :791-794</tspan><tspan x="916.0" dy="17">AD9528_requestSysref(1) + mdelay(1)</tspan><tspan x="916.0" dy="17">AD9528_requestSysref(1) + mdelay(5)</tspan></text>
+<rect x="904.0" y="3341.0" width="360" height="86.0" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+<text x="916.0" y="3363.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">4.6  链路状态检查  :800-822</tspan><tspan x="916.0" dy="17">MYKONOS_readRxFramerStatus()  → 0x3E</tspan><tspan x="916.0" dy="17">MYKONOS_readOrxFramerStatus() → 0x3E</tspan><tspan x="916.0" dy="17">MYKONOS_readDeframerStatus()  → 0x28</tspan></text>
+<rect x="904.0" y="3439.0" width="360" height="103.0" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+<text x="916.0" y="3461.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">4.7  跟踪校准 &amp; 开射频  :829-852</tspan><tspan x="916.0" dy="17">enableTrackingCals(trackingCalMask)</tspan><tspan x="916.0" dy="17">MYKONOS_radioOn()</tspan><tspan x="916.0" dy="17">setObsRxPathSource(OBS_RXOFF)</tspan><tspan x="916.0" dy="17">setObsRxPathSource(OBS_INTERNALCALS)</tspan></text>
+<rect x="1336.0" y="3439.0" width="360" height="69.0" rx="8" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.4"/>
+<text x="1348.0" y="3461.0" font-size="13" fill="#1e293b"><tspan x="1348.0" dy="0">MYKONOS_radioOn() 内部：</tspan><tspan x="1348.0" dy="17">MYKONOS_sendArmCommand(RADIOON_OPCODE)</tspan><tspan x="1348.0" dy="17">→ MYKONOS_waitArmCmdStatus()</tspan></text>
+<rect x="904.0" y="3554.0" width="360" height="137.0" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+<text x="916.0" y="3576.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">4.8  看门狗 / 状态打印  :857-869</tspan><tspan x="916.0" dy="17">axi_jesd204_rx_watchdog(rx_jesd, rx_os_jesd)</tspan><tspan x="916.0" dy="17">no_os_mdelay(1000)</tspan><tspan x="916.0" dy="17">axi_jesd204_rx_status_read() + laneinfo_read()</tspan><tspan x="916.0" dy="17">axi_jesd204_tx_status_read()</tspan><tspan x="916.0" dy="17">axi_jesd204_rx_status_read(rx_os_jesd)</tspan><tspan x="916.0" dy="17">  + laneinfo_read()</tspan></text>
+<rect x="904.0" y="3703.0" width="360" height="103.0" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+<text x="916.0" y="3725.0" font-size="13" fill="#0f172a"><tspan x="916.0" dy="0">4.9  数据核初始化  :872-883</tspan><tspan x="916.0" dy="17">axi_dac_init(&amp;tx_dac)</tspan><tspan x="916.0" dy="17">axi_adc_init(&amp;rx_adc)</tspan><tspan x="916.0" dy="17">setObsRxPathSource(OBS_RX1_SNIFFERLO)</tspan><tspan x="916.0" dy="17">axi_adc_init(&amp;rx_obs_adc)</tspan></text>
+<rect x="904.0" y="3818.0" width="360" height="69.0" rx="8" fill="#f3f4f6" stroke="#9ca3af" stroke-width="1.4" stroke-dasharray="5 4"/>
+<text x="916.0" y="3840.0" font-size="13" fill="#4b5563"><tspan x="916.0" dy="0">[DMA_EXAMPLE]  :892-930</tspan><tspan x="916.0" dy="17">axi_dac_load_custom_data · axi_dmac_init ×3</tspan><tspan x="916.0" dy="17">axi_dmac_transfer_start · wait_completion</tspan></text>
+<rect x="904.0" y="3899.0" width="360" height="69.0" rx="8" fill="#f3f4f6" stroke="#9ca3af" stroke-width="1.4" stroke-dasharray="5 4"/>
+<text x="916.0" y="3921.0" font-size="13" fill="#4b5563"><tspan x="916.0" dy="0">[IIO_SUPPORT]  :1036-1112</tspan><tspan x="916.0" dy="17">axi_dmac_init ×3 · iio_axi_adc_init ×2</tspan><tspan x="916.0" dy="17">iio_axi_dac_init · iio_app_init · iio_app_run</tspan></text>
+<rect x="472.0" y="3980.0" width="360" height="86.0" rx="8" fill="#111827" stroke="#111827" stroke-width="2"/>
+<text x="484.0" y="4002.0" font-size="13.2" fill="#ffffff" font-weight="600"><tspan x="484.0" dy="0">printf(&quot;Done&quot;); return 0;</tspan><tspan x="484.0" dy="17">任一阶段失败: goto error_N</tspan><tspan x="484.0" dy="17">→ 逆序 remove：mykonos → xcvr → jesd</tspan><tspan x="484.0" dy="17">   → clkgen → SPI → return -1</tspan></text>
+</svg>
+</div>
+</body>
+</html>
